@@ -52,6 +52,28 @@ export function trackId(track) {
   return JSON.stringify([track.path, Number(track.size) || 0, track.modified || ""])
 }
 
+export function hasTrackMetadata(track) {
+  return Boolean(track && ((Number(track.size) || 0) > 0 || Boolean(track.modified)))
+}
+
+export function findProgressRecord(records, owner, track) {
+  if (!track || !Array.isArray(records)) return undefined
+  const id = trackId(track)
+  const exact = records.find((record) => record.account === owner && record.id === id)
+  if (exact) return exact
+  // Fall back to path matching only when either the requested track or stored record lacks
+  // file size/modified metadata (e.g. launched from global search or fallback cards).
+  const targetHasMeta = hasTrackMetadata(track)
+  const candidates = records.filter(
+    (record) =>
+      record.account === owner &&
+      record.track?.path === track.path &&
+      (!targetHasMeta || !hasTrackMetadata(record.track)),
+  )
+  if (!candidates.length) return undefined
+  return candidates.reduce((best, item) => ((item.updatedAt || 0) > (best.updatedAt || 0) ? item : best))
+}
+
 export function mediaUrl(endpoint, track, sign) {
   if (!isWithinRoot(track.path)) throw new Error("音频不在有声书目录内")
   const url = new URL(`${endpoint}/d${track.path.split("/").map(encodeURIComponent).join("/")}`)

@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { ROOT, resolveEndpoint, isWithinRoot, mediaUrl, trackId, showBookOverview, findGuideInPages } from "./config.js"
+import { ROOT, resolveEndpoint, isWithinRoot, mediaUrl, trackId, hasTrackMetadata, findProgressRecord, showBookOverview, findGuideInPages } from "./config.js"
 
 test("guide lookup scans later pages and stops after cancellation or the last page", async () => {
   const audio = Array.from({ length: 50 }, (_, i) => ({ name: `Chapter ${i}.mp3`, is_dir: false }))
@@ -55,6 +55,28 @@ test("replacing a file creates a different progress identity", () => {
   const track = { path: `${ROOT}/book.mp3`, size: 100, modified: "2026-10-18" }
   assert.notEqual(trackId(track), trackId({ ...track, size: 200 }))
   assert.notEqual(trackId(track), trackId({ ...track, modified: "2026-10-19" }))
+})
+
+test("findProgressRecord recovers path-matched progress when metadata is missing without breaking file replacement", () => {
+  const path = `${ROOT}/心智成长/刻意练习/Robert Pool - Peak.mp3`
+  const fullTrack = { path, size: 288232070, modified: "2026-10-18T10:06:28+08:00" }
+  const saved = {
+    account: "yjn",
+    id: trackId(fullTrack),
+    track: fullTrack,
+    position: 2886.75,
+    updatedAt: 200,
+  }
+  const otherAccount = { ...saved, account: "bob", position: 99 }
+  // Search result omits size & modified: must still find yjn's record, never bob's
+  assert.equal(findProgressRecord([otherAccount, saved], "yjn", { path, name: "Robert Pool - Peak.mp3", is_dir: false })?.position, 2886.75)
+  // Replaced file with different size/modified must NOT reuse old progress
+  assert.equal(findProgressRecord([saved], "yjn", { path, size: 300000000, modified: "2026-12-01" }), undefined)
+  // Legacy record saved without metadata is recovered when playing full-metadata track if no exact match exists
+  const legacyNoMeta = { account: "yjn", id: trackId({ path }), track: { path, name: "Peak.mp3" }, position: 420, updatedAt: 100 }
+  assert.equal(findProgressRecord([legacyNoMeta], "yjn", fullTrack)?.position, 420)
+  // Exact match always wins over legacy fallback
+  assert.equal(findProgressRecord([legacyNoMeta, saved], "yjn", fullTrack)?.position, 2886.75)
 })
 
 test("readalong paths remain strictly within library root", () => {

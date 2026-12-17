@@ -1,7 +1,7 @@
 import { OfflineLibrary, OFFLINE_CACHE } from "./offline-store.js"
 import { UserSync } from "./user-sync.js"
 import { openSyncStore } from "./sync-store.js"
-import { ROOT, resolveEndpoint, isWithinRoot, trackId, mediaUrl as remoteMediaUrl, showBookOverview, findGuideInPages } from "./config.js"
+import { ROOT, resolveEndpoint, isWithinRoot, trackId, hasTrackMetadata, findProgressRecord, mediaUrl as remoteMediaUrl, showBookOverview, findGuideInPages } from "./config.js"
 import { getBookSummary, getBookCover, getJacketColors, hasBookReadalong } from "./summaries.js"
 import { resolvePlaybackSegment, SYNC_STATE } from "./readalong-sync.js"
 import { timelinePathForSource } from "./timeline-loader.js"
@@ -43,6 +43,8 @@ let current = null
 let currentBookFolder = ""
 let ready = false
 let pendingPosition = null
+let pendingRestoreAttempted = null
+let userExplicitSeek = false
 let lastSave = 0
 let playRequest = 0
 let browseRequest = 0
@@ -50,6 +52,10 @@ let preparedNext = null
 let nextPreparation = null
 let db = null
 let directoryPassword = ""
+let storesReady = Promise.resolve()
+let databaseLoaded = false
+let syncStoreLoaded = false
+let initialSyncCompleted = false
 let syncStore = null
 let userSync = null
 let syncAccount = ""
@@ -186,7 +192,7 @@ function libraryRecords() {
     .sort((a, b) => b.updatedAt - a.updatedAt)
 }
 function progress(track) {
-  return records.find((record) => record.account === account() && record.id === trackId(track))
+  return findProgressRecord(records, account(), track)
 }
 function durationText(seconds) {
   const s = Math.max(0, Math.floor(Number(seconds) || 0))
@@ -384,11 +390,45 @@ async function openDatabase() {
   // The app may already have recorded progress while the database was opening.
   const pending = records
   db = handle
+  databaseLoaded = true
   records = stored
   for (const record of pending) {
     const existing = records.find((item) => item.key === record.key)
-    if (!existing || existing.updatedAt < record.updatedAt) persist(record)
+    if (!existing || (existing.updatedAt < record.updatedAt && (existing.completed || record.position >= existing.position))) persist(record)
   }
+}
+
+async function resolveSavedProgress(track) {
+  const owner = account()
+  const local = findProgressRecord(records, owner, track)
+  if (local) return local
+  if (syncStore) {
+    try {
+      const rows = await syncStore.list(owner)
+      const row = rows.find((item) => item.kind === "progress" && item.id === track.path && item.value?.track)
+      if (row) {
+        const storedTrack = row.value.track
+        const compatible = !hasTrackMetadata(track) || !hasTrackMetadata(storedTrack) || trackId(storedTrack) === trackId(track)
+        if (compatible) {
+          const hydrated = { ...row.value, account: owner, id: trackId(storedTrack), key: JSON.stringify([owner, trackId(storedTrack)]) }
+          persist(hydrated)
+          return hydrated
+        }
+      }
+    } catch {
+      /* Ignore transient sync store read error and fall back to journal */
+    }
+  }
+  const journal = read(localStorage, JOURNAL, null)
+  if (
+    journal &&
+    journal.account === owner &&
+    journal.track?.path === track.path &&
+    (!hasTrackMetadata(track) || !hasTrackMetadata(journal.track) || trackId(journal.track) === trackId(track))
+  ) {
+    return journal
+  }
+  return undefined
 }
 
 function persist(record) {
@@ -437,10 +477,20 @@ async function startUserSync() {
   })
   userSync = client
   try {
+    const cachedSyncRows = await syncStore.list(owner)
+    if (syncAccount !== owner) return
+    for (const row of cachedSyncRows) {
+      if (row.kind === "progress" && row.value?.track && isWithinRoot(row.value.track.path)) {
+        const hydrated = { ...row.value, account: owner, id: trackId(row.value.track), key: JSON.stringify([owner, trackId(row.value.track)]) }
+        const existing = records.find((item) => item.key === hydrated.key)
+        if (!existing || (hydrated.updatedAt || 0) > (existing.updatedAt || 0)) persist(hydrated)
+      }
+    }
     for (const record of records.filter(row => row.account === owner && row.track && isWithinRoot(row.track.path)).sort((a, b) => b.updatedAt - a.updatedAt)) {
       await client.seed("progress", record.track.path, record)
     }
     await client.sync()
+    initialSyncCompleted = true
     if (userSync === client) { render(); await renderSyncItems() }
   } catch (error) {
     if (userSync === client) {
@@ -538,6 +588,9 @@ async function renderSyncItems() {
       playBtn.addEventListener("click", attempt(async () => {
         await loadTrack(row.value.track)
         pendingPosition = Math.max(0, row.value.position)
+        pendingRestoreAttempted = null
+        ready = false
+        userExplicitSeek = true
         restorePosition()
       }))
 
@@ -567,6 +620,9 @@ function saveProgress(completed = audio.ended) {
     audio.duration <= 0
   )
     return
+  if (!databaseLoaded && !syncStoreLoaded && !initialSyncCompleted && !userExplicitSeek && audio.currentTime < 15) {
+    return
+  }
   const record = {
     key: JSON.stringify([account(), trackId(current)]),
     account: account(),
@@ -1372,6 +1428,8 @@ async function loadTrack(track, preparedUrl) {
   audio.pause()
   ready = false
   pendingPosition = null
+  pendingRestoreAttempted = null
+  userExplicitSeek = false
   current = null
   preparedNext = null
   if ($("btn-next")) $("btn-next").disabled = true
@@ -1453,12 +1511,44 @@ async function loadTrack(track, preparedUrl) {
   $("mini-player").hidden = false
   updatePlayButtonUI(false)
 
-  const url = preparedUrl || (await stream(track))
+  let resolvedTrack = track
+  if (!hasTrackMetadata(resolvedTrack) && offlineOwner === account() && offlineLibrary) {
+    const localListing = offlineLibrary.listing(parentDir)?.content || []
+    const localMeta = localListing.find((item) => !item.is_dir && item.name === resolvedTrack.name)
+    if (localMeta) {
+      resolvedTrack = { ...resolvedTrack, size: localMeta.size ?? resolvedTrack.size, modified: localMeta.modified ?? resolvedTrack.modified }
+    }
+  }
+
+  let url = preparedUrl
+  if (!url) {
+    if (
+      !hasTrackMetadata(resolvedTrack) &&
+      !(offlineOwner === account() && offlineLibrary?.localUrl(resolvedTrack.path)) &&
+      !offlineBrowsing &&
+      navigator.onLine
+    ) {
+      const info = await api("fs/get", { path: resolvedTrack.path, password: directoryPassword })
+      resolvedTrack = { ...resolvedTrack, size: info.size ?? resolvedTrack.size, modified: info.modified ?? resolvedTrack.modified }
+      url = mediaUrl(endpoint, resolvedTrack, info.sign)
+    } else {
+      url = await stream(resolvedTrack)
+    }
+  }
   if (request !== playRequest) return
-  const saved = progress(track)
-  current = track
-  currentBookFolder = track.path.slice(0, track.path.lastIndexOf("/"))
+  await storesReady
+  if (request !== playRequest) return
+  const saved = await resolveSavedProgress(resolvedTrack)
+  if (request !== playRequest) return
+  if (saved && !hasTrackMetadata(resolvedTrack) && hasTrackMetadata(saved.track)) {
+    resolvedTrack = { ...resolvedTrack, size: saved.track.size, modified: saved.track.modified }
+  }
+  current = resolvedTrack
+  currentBookFolder = resolvedTrack.path.slice(0, resolvedTrack.path.lastIndexOf("/"))
   pendingPosition = saved && !saved.completed ? Math.max(0, saved.position - 3) : 0
+  if (pendingPosition > 0 && trackDesc) {
+    trackDesc.textContent = `正在恢复至 ${durationText(pendingPosition)}…`
+  }
 
   audio.src = url
   audio.playbackRate = Number(prefs.speed) || 1
@@ -1466,9 +1556,9 @@ async function loadTrack(track, preparedUrl) {
 
   playAudio()
   nextPreparation = prepareNext(request)
-  setupReadalong(track, request)
-  setupPdf(track, request)
-  setupGuide(track, request)
+  setupReadalong(resolvedTrack, request)
+  setupPdf(resolvedTrack, request)
+  setupGuide(resolvedTrack, request)
   renderDrawerTrackList()
 }
 
@@ -1502,6 +1592,14 @@ function playAudio() {
   })
 }
 
+function finishPositionRestore(target) {
+  pendingPosition = null
+  pendingRestoreAttempted = null
+  ready = true
+  const resumeDesc = $("player-track-desc")
+  if (resumeDesc) resumeDesc.textContent = target > 0 ? `已续播至 ${durationText(target)} (回退3秒)` : "已准备就绪"
+}
+
 function restorePosition() {
   if (
     !current ||
@@ -1511,20 +1609,34 @@ function restorePosition() {
   )
     return
   const target = Math.min(pendingPosition, Math.max(0, audio.duration - 1))
+  if (target <= 0) {
+    finishPositionRestore(0)
+    return
+  }
+  if (!audio.seeking && Math.abs(audio.currentTime - target) <= 2) {
+    finishPositionRestore(target)
+    return
+  }
+  if (audio.seeking && pendingRestoreAttempted === target) return
   try {
+    pendingRestoreAttempted = target
     audio.currentTime = target
-    pendingPosition = null
-    ready = true
-    const resumeDesc = $("player-track-desc")
-    if (resumeDesc) resumeDesc.textContent = target > 0 ? `已续播至 ${durationText(target)} (回退3秒)` : "已准备就绪"
   } catch {
     /* Stream seekable */
+    return
+  }
+  if (!audio.seeking && Math.abs(audio.currentTime - target) <= 2) {
+    finishPositionRestore(target)
   }
 }
 
 function seek(seconds) {
   invalidateReadalong()
-  if (ready && Number.isFinite(audio.duration)) {
+  if (Number.isFinite(audio.duration) && audio.duration > 0 && (ready || pendingPosition !== null)) {
+    pendingPosition = null
+    pendingRestoreAttempted = null
+    ready = true
+    userExplicitSeek = true
     audio.currentTime = Math.max(0, Math.min(audio.duration, seconds))
   }
 }
@@ -1647,8 +1759,17 @@ $("seek-slider").addEventListener("change", (e) => {
 
 // Audio Element Events
 audio.addEventListener("loadedmetadata", restorePosition)
+audio.addEventListener("loadeddata", restorePosition)
 audio.addEventListener("canplay", restorePosition)
 audio.addEventListener("seeked", () => {
+  if (pendingPosition !== null && Number.isFinite(audio.duration) && audio.duration > 0) {
+    const target = Math.min(pendingPosition, Math.max(0, audio.duration - 1))
+    if (Math.abs(audio.currentTime - target) <= 2) {
+      finishPositionRestore(target)
+    } else {
+      pendingRestoreAttempted = null
+    }
+  }
   if (readalongActive) syncReadalong(true)
 })
 audio.addEventListener("timeupdate", () => {
@@ -1686,8 +1807,9 @@ audio.addEventListener("timeupdate", () => {
 
 audio.addEventListener("playing", () => {
   updatePlayButtonUI(true)
+  if (pendingPosition !== null) restorePosition()
   const playingDesc = $("player-track-desc")
-  if (playingDesc) playingDesc.textContent = "正在播放 · 进度自动保存"
+  if (playingDesc && ready && pendingPosition === null) playingDesc.textContent = "正在播放 · 进度自动保存"
   if ("audioSession" in navigator) {
     try {
       navigator.audioSession.type = "playback"
@@ -2949,9 +3071,9 @@ async function init() {
     console.warn(error)
     notice("本机下载库暂时无法打开，先使用在线书库。")
   })
-  const storesReady = Promise.allSettled([
-    withTimeout(openDatabase(), 4000, "打开收听记录").then(() => render()),
-    withTimeout(openSyncStore(), 4000, "打开同步队列").then((store) => { syncStore = store }),
+  storesReady = Promise.allSettled([
+    withTimeout(openDatabase(), 4000, "打开收听记录").then(() => { databaseLoaded = true; render() }),
+    withTimeout(openSyncStore(), 4000, "打开同步队列").then((store) => { syncStore = store; syncStoreLoaded = true }),
   ]).then((results) => {
     if (results.some((result) => result.status === "rejected"))
       notice("无法打开本地存储，收听记录可能无法持久保存。")
