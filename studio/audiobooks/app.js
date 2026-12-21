@@ -3110,18 +3110,10 @@ async function init() {
     }
   }
 
-  // Register Service Worker with cache busting & auto-reload on update
+  // Register Service Worker without forcing reload loops on iOS WebKit controllerchange.
+  // App shell requests are already network-first, so updated builds take effect on load.
   if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("./sw.js?v=32").then((reg) => {
-      reg.update().catch(() => {})
-    }).catch(() => {})
-    let refreshing = false
-    navigator.serviceWorker.addEventListener("controllerchange", () => {
-      if (!refreshing) {
-        refreshing = true
-        window.location.reload()
-      }
-    })
+    navigator.serviceWorker.register("./sw.js?v=33").catch(() => {})
   }
 }
 
