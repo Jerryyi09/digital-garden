@@ -14,13 +14,13 @@ IMAGE_NAME = "ghcr.io/home-assistant/home-assistant:latest"
 
 HEALTH_LOCATION = """
     location /health/v1/ {
-        client_max_body_size 24m;
+        client_max_body_size 128m;
         proxy_pass http://garden-health-api:8792;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_connect_timeout 5s;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 120s;
     }
 """
 
@@ -49,13 +49,17 @@ def updated_nginx_config(text: str) -> str:
     raise ValueError("HTTPS server block not found")
   http_part, https_part = result[:https_idx], result[https_idx:]
 
-  if "location /health/v1/" not in http_part:
+  if "location /health/v1/" in http_part:
+    http_part = http_part.replace("client_max_body_size 24m;", "client_max_body_size 128m;").replace("proxy_read_timeout 60s;", "proxy_read_timeout 120s;")
+  else:
     marker = "    location /alist {"
     pos = http_part.find(marker)
     if pos >= 0:
       http_part = http_part[:pos] + HEALTH_LOCATION.lstrip("\n") + "\n" + http_part[pos:]
 
-  if "location /health/v1/" not in https_part:
+  if "location /health/v1/" in https_part:
+    https_part = https_part.replace("client_max_body_size 24m;", "client_max_body_size 128m;").replace("proxy_read_timeout 60s;", "proxy_read_timeout 120s;")
+  else:
     anchor = "location = /sync/v1/search"
     start = https_part.find(anchor)
     if start < 0:

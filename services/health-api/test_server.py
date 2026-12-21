@@ -102,18 +102,21 @@ class HealthApiTest(unittest.TestCase):
     st_bad, _, _ = self.request("POST", "/health/v1/webhook/apple-health", body={"metrics": []}, headers={"Authorization": "Bearer bad"})
     self.assertEqual(st_bad, 401)
 
-    # Health Auto Export payload
+    # Health Auto Export payload (including sleep totalSleep, Avg HR, multi-sample steps)
     hae_payload = {
         "data": {
             "metrics": [
                 {"name": "blood_glucose", "units": "mmol/L", "data": [{"date": "2026-12-21 07:30:00", "qty": 5.7}]},
                 {"name": "blood_pressure", "units": "mmHg", "data": [{"date": "2026-12-21 07:35:00", "systolic": 114, "diastolic": 72}]},
+                {"name": "sleep_analysis", "units": "hr", "data": [{"date": "2026-12-21 06:30:00", "totalSleep": 7.5}]},
+                {"name": "step_count", "units": "count", "data": [{"date": "2026-12-21 08:00:00", "qty": 1200}, {"date": "2026-12-21 09:00:00", "qty": 2300}]},
+                {"name": "heart_rate", "units": "count/min", "data": [{"date": "2026-12-21 08:00:00", "Avg": 68}, {"date": "2026-12-21 09:00:00", "Avg": 72}]},
             ]
         }
     }
     st_ok, res, _ = self.request("POST", "/health/v1/webhook/apple-health", body=hae_payload, headers={"Authorization": f"Bearer {wh_token}"})
     self.assertEqual(st_ok, 200)
-    self.assertEqual(res["ingested"], 3)
+    self.assertEqual(res["ingested"], 6)
 
   def test_vitals_meals_meds_experiments_and_ai_chat(self):
     hdr = {"Authorization": "dev-admin"}

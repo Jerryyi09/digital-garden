@@ -8,6 +8,7 @@ Mirrors services/audiobook-sync/server.py security model:
 import base64
 import csv
 import email
+import gzip
 import html
 import io
 import json
@@ -15,6 +16,7 @@ import mimetypes
 import os
 import re
 import secrets
+import socket
 import time
 import urllib.error
 import urllib.parse
@@ -57,6 +59,7 @@ ALLOWED_ORIGINS = {
 }
 ALLOW_LOCAL_ORIGINS = os.environ.get("GARDEN_HEALTH_ALLOW_LOCAL", "0") == "1"
 MAX_BODY = 24 * 1024 * 1024  # 24 MB for PDF / photo uploads
+MAX_WEBHOOK_BODY = 128 * 1024 * 1024  # 128 MB for full historical Apple Health JSON exports
 
 
 def authenticate_alist(token: str, client_id: str = "", device_key: str = ""):
@@ -468,7 +471,7 @@ def _render_mht_as_html(path: Path) -> bytes:
 
 
 def _parse_apple_health_payload(payload: dict) -> list[dict]:
-  """Accept both Health Auto Export format and simplified iOS Shortcuts payloads."""
+  """Accept both Health Auto Export format (v1/v2) and simplified iOS Shortcuts payloads."""
   out = []
   name_map = {
       "blood_glucose": ("fpg", "mmol/L"),
@@ -480,6 +483,9 @@ def _parse_apple_health_payload(payload: dict) -> list[dict]:
       "weight_body_mass": ("weight", "kg"),
       "body_mass": ("weight", "kg"),
       "weight": ("weight", "kg"),
+      "body_mass_index": ("bmi", "kg/m²"),
+      "body_fat_percentage": ("body_fat", "%"),
+      "waist_circumference": ("waist", "cm"),
       "step_count": ("steps", "步"),
       "steps": ("steps", "步"),
       "resting_heart_rate": ("rhr", "bpm"),
@@ -499,35 +505,76 @@ def _parse_apple_health_payload(payload: dict) -> list[dict]:
   # Format A: Health Auto Export { data: { metrics: [ { name, units, data: [...] } ] } }
   hae_metrics = ((payload.get("data") or {}).get("metrics")) if isinstance(payload.get("data"), dict) else None
   if isinstance(hae_metrics, list):
+    daily_steps: dict[str, float] = defaultdict(float)
+    daily_exercise: dict[str, float] = defaultdict(float)
+    daily_pulse: dict[str, list[float]] = defaultdict(list)
+
     for m in hae_metrics:
       mname = str(m.get("name") or "").lower().strip()
       units = str(m.get("units") or "").strip()
+      units_l = units.lower()
       for pt in m.get("data") or []:
-        dt = str(pt.get("date") or datetime.now().isoformat(timespec="seconds")).replace(" ", "T")[:19]
+        if not isinstance(pt, dict):
+          continue
+        dt = str(pt.get("date") or pt.get("sleepStart") or datetime.now().isoformat(timespec="seconds")).replace(" ", "T")[:19]
+        day = dt[:10]
         if mname in ("blood_pressure", "bloodpressure"):
-          if pt.get("systolic") is not None:
-            out.append({"recorded_at": dt, "metric_type": "sbp", "value": float(pt["systolic"]), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
-          if pt.get("diastolic") is not None:
-            out.append({"recorded_at": dt, "metric_type": "dbp", "value": float(pt["diastolic"]), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
+          sys_v = pt.get("systolic", pt.get("Systolic"))
+          dia_v = pt.get("diastolic", pt.get("Diastolic"))
+          if sys_v is not None:
+            out.append({"recorded_at": dt, "metric_type": "sbp", "value": float(sys_v), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
+          if dia_v is not None:
+            out.append({"recorded_at": dt, "metric_type": "dbp", "value": float(dia_v), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
           continue
         mapped = name_map.get(mname)
         if not mapped:
           continue
-        qty = pt.get("qty", pt.get("Avg", pt.get("value")))
+        mtype, def_unit = mapped
+        if mtype == "sleep_min":
+          qty = pt.get("totalSleep", pt.get("asleep", pt.get("qty", pt.get("value"))))
+        elif mtype == "pulse":
+          qty = pt.get("Avg", pt.get("avg", pt.get("qty", pt.get("value"))))
+        else:
+          qty = pt.get("qty", pt.get("Avg", pt.get("avg", pt.get("value"))))
         if qty is None:
           continue
-        val = float(qty)
-        mtype, def_unit = mapped
-        if mtype == "fpg" and units.lower() == "mg/dl":
+        try:
+          val = float(qty)
+        except (ValueError, TypeError):
+          continue
+
+        if mtype == "fpg" and units_l == "mg/dl":
           val = round(val / 18.0, 2)
-          units = "mmol/L"
-        elif mtype == "weight" and units.lower() in ("lb", "lbs"):
+          units_out = "mmol/L"
+        elif mtype == "weight" and units_l in ("lb", "lbs"):
           val = round(val * 0.453592, 2)
-          units = "kg"
-        elif mtype == "sleep_min" and units.lower() in ("hr", "hours", "h"):
-          val = round(val * 60, 0)
-          units = "min"
-        out.append({"recorded_at": dt, "metric_type": mtype, "value": val, "unit": units or def_unit, "context": str(pt.get("context") or "Apple Health"), "source": "apple_health"})
+          units_out = "kg"
+        elif mtype == "sleep_min":
+          if units_l in ("hr", "hours", "h") or (not units_l and val <= 24):
+            val = round(val * 60, 0)
+          units_out = "min"
+        else:
+          units_out = units or def_unit
+
+        # Aggregate high-frequency Apple Watch metrics per day to keep SQLite fast & clean
+        if mtype == "steps":
+          daily_steps[day] += val
+          continue
+        if mtype == "exercise_min":
+          daily_exercise[day] += val
+          continue
+        if mtype == "pulse":
+          daily_pulse[day].append(val)
+          continue
+
+        out.append({"recorded_at": dt, "metric_type": mtype, "value": round(val, 2), "unit": units_out, "context": str(pt.get("context") or "Apple Health"), "source": "apple_health"})
+
+    for day, total in daily_steps.items():
+      out.append({"recorded_at": f"{day}T23:59:00", "metric_type": "steps", "value": round(total, 0), "unit": "步", "context": "Apple Health 日汇总", "source": "apple_health"})
+    for day, total in daily_exercise.items():
+      out.append({"recorded_at": f"{day}T23:59:00", "metric_type": "exercise_min", "value": round(total, 1), "unit": "min", "context": "Apple Health 日汇总", "source": "apple_health"})
+    for day, vals in daily_pulse.items():
+      out.append({"recorded_at": f"{day}T12:00:00", "metric_type": "pulse", "value": round(sum(vals) / len(vals), 1), "unit": "bpm", "context": "Apple Health 日均值", "source": "apple_health"})
     return out
 
   # Format B: Simple iOS Shortcuts { metrics: [...] } or single object
@@ -597,16 +644,19 @@ class Handler(BaseHTTPRequestHandler):
     self.end_headers()
     self.wfile.write(body)
 
-  def read_json_body(self):
+  def read_json_body(self, max_bytes: int = MAX_BODY):
     try:
       length = int(self.headers.get("Content-Length", "0"))
     except ValueError:
       return None
-    if not 0 < length <= MAX_BODY:
+    if not 0 < length <= max_bytes:
       return None
     try:
-      return json.loads(self.rfile.read(length).decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
+      raw = self.rfile.read(length)
+      if (self.headers.get("Content-Encoding") or "").lower().strip() == "gzip" or raw[:2] == b"\x1f\x8b":
+        raw = gzip.decompress(raw)
+      return json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, OSError):
       return None
 
   def require_user(self):
@@ -690,7 +740,7 @@ class Handler(BaseHTTPRequestHandler):
       token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else self.headers.get("X-Health-Token", "").strip()
       if not token:
         return self.send_json(401, {"error": "missing_webhook_token"})
-      payload = self.read_json_body()
+      payload = self.read_json_body(max_bytes=MAX_WEBHOOK_BODY)
       if not isinstance(payload, dict):
         return self.send_json(400, {"error": "invalid_json"})
       with connect(DB_PATH) as db:
@@ -700,17 +750,15 @@ class Handler(BaseHTTPRequestHandler):
         uid = row["user_id"]
         records = _parse_apple_health_payload(payload)
         ts = now_ms()
-        inserted = 0
-        for rec in records:
-          db.execute(
+        if records:
+          db.executemany(
               """INSERT OR REPLACE INTO vitals_daily
                  (user_id, recorded_at, metric_type, value, unit, context, source, note, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
-              (uid, rec["recorded_at"], rec["metric_type"], rec["value"], rec["unit"], rec["context"], rec["source"], ts),
+              [(uid, rec["recorded_at"], rec["metric_type"], rec["value"], rec["unit"], rec["context"], rec["source"], ts) for rec in records],
           )
-          inserted += 1
         db.execute("UPDATE user_settings SET last_apple_sync_at=?, updated_at=? WHERE user_id=?", (ts, ts, uid))
-      return self.send_json(200, {"ok": True, "ingested": inserted, "synced_at": ts})
+      return self.send_json(200, {"ok": True, "ingested": len(records), "synced_at": ts})
 
     user = self.require_user()
     if user is None:
@@ -1096,9 +1144,20 @@ class Handler(BaseHTTPRequestHandler):
     return self.send_json(404, {"error": "not_found"})
 
 
+class DualStackHTTPServer(ThreadingHTTPServer):
+  address_family = socket.AF_INET6
+
+  def server_bind(self):
+    self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+    super().server_bind()
+
+
 if __name__ == "__main__":
   initialize_database(DB_PATH)
   FILES_ROOT.mkdir(parents=True, exist_ok=True)
   host = os.environ.get("GARDEN_HEALTH_HOST", "127.0.0.1")
   port = int(os.environ.get("GARDEN_HEALTH_PORT", "8792"))
-  ThreadingHTTPServer((host, port), Handler).serve_forever()
+  if host in ("0.0.0.0", "::"):
+    DualStackHTTPServer(("::", port), Handler).serve_forever()
+  else:
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
