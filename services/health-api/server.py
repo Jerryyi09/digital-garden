@@ -1,0 +1,1104 @@
+"""Authenticated per-user Health API server (Python stdlib + SQLite WAL).
+
+Mirrors services/audiobook-sync/server.py security model:
+- Authenticates requests against AList /alist/api/me (per-user isolation by AList user_id).
+- Dedicated per-user Bearer token for Apple Health Webhook (Health Auto Export / iOS Shortcuts).
+- Serves private original medical reports strictly within the authenticated user's directory.
+"""
+import base64
+import csv
+import email
+import html
+import io
+import json
+import mimetypes
+import os
+import re
+import secrets
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from analytics import (
+    analyze_meal,
+    answer_health_question,
+    compute_dynamic_baselines,
+    compute_ema,
+    compute_tag_impacts,
+    load_llm_config,
+    ocr_lab_report,
+)
+from db import (
+    connect,
+    ensure_user_initialized,
+    initialize_database,
+    map_system_group,
+    now_ms,
+    safe_json_loads,
+)
+
+DB_PATH = os.environ.get("GARDEN_HEALTH_DB", "health.sqlite3")
+FILES_ROOT = Path(os.environ.get("GARDEN_HEALTH_FILES", "health-files")).resolve()
+ALIST_ME = os.environ.get("GARDEN_ALIST_ME", "http://127.0.0.1:5244/alist/api/me")
+AUTH_MODE = os.environ.get("GARDEN_HEALTH_AUTH_MODE", "alist")  # 'alist' | 'dev'
+ALLOWED_ORIGINS = {
+    "https://notes.melyi.uk",
+    "https://melyi.uk:8089",
+    "https://melyi.uk",
+    "http://10.0.0.85:8088",
+}
+ALLOW_LOCAL_ORIGINS = os.environ.get("GARDEN_HEALTH_ALLOW_LOCAL", "0") == "1"
+MAX_BODY = 24 * 1024 * 1024  # 24 MB for PDF / photo uploads
+
+
+def authenticate_alist(token: str, client_id: str = "", device_key: str = ""):
+  if AUTH_MODE == "dev":
+    if token == "dev-token-user2":
+      return (2, "member2", False)
+    if token:
+      return (1, "admin", True)
+    return None
+  if not token or len(token) > 8192:
+    return None
+  if len(client_id) > 512 or len(device_key) > 8192:
+    return None
+  headers = {"Authorization": token}
+  if client_id:
+    headers["Client-Id"] = client_id
+  if device_key:
+    headers["Device-Key"] = device_key
+  req = urllib.request.Request(ALIST_ME, headers=headers)
+  try:
+    with urllib.request.urlopen(req, timeout=5) as resp:
+      result = json.load(resp)
+    user = result.get("data") or {}
+    role = user.get("role")
+    if isinstance(role, list):
+      allowed_role = bool(role) and all(type(v) is int and v > 0 and v != 1 for v in role)
+      is_admin = 2 in role
+    else:
+      allowed_role = type(role) is int and role in (0, 2)
+      is_admin = role == 2
+    if result.get("code") != 200 or user.get("disabled") is not False or not allowed_role:
+      return None
+    user_id = user.get("id")
+    username = str(user.get("username") or f"user-{user_id}")
+    if isinstance(user_id, int) and not isinstance(user_id, bool) and user_id > 0:
+      return (user_id, username, is_admin)
+    return None
+  except (OSError, ValueError, urllib.error.URLError):
+    return None
+
+
+def _eval_ruler_status(val: float, target: dict) -> tuple[str, str]:
+  direction = target.get("direction", "low")
+  clin_max = target.get("clinical_max")
+  clin_min = target.get("clinical_min")
+  opt_max = target.get("optimal_max")
+  opt_min = target.get("optimal_min")
+  if direction == "low":
+    if clin_max is not None and val > clin_max * 1.15:
+      return "alert", "警惕"
+    if clin_max is not None and val > clin_max:
+      return "warn", "偏高"
+    if opt_max is not None and val > opt_max:
+      return "warn", "临界"
+    return "ok", "达标"
+  else:
+    if clin_min is not None and val < clin_min * 0.85:
+      return "alert", "警惕"
+    if clin_min is not None and val < clin_min:
+      return "warn", "偏低"
+    if opt_min is not None and val < opt_min:
+      return "warn", "偏低"
+    return "ok", "达标"
+
+
+def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False) -> dict:
+  ensure_user_initialized(db, user_id, username)
+  today_str = date.today().isoformat()
+
+  prof_row = db.execute("SELECT * FROM user_profile WHERE user_id=?", (user_id,)).fetchone()
+  profile = dict(prof_row) if prof_row else {}
+  settings_row = db.execute("SELECT * FROM user_settings WHERE user_id=?", (user_id,)).fetchone()
+  settings = dict(settings_row) if settings_row else {}
+
+  # Lab results
+  lab_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM lab_results WHERE user_id=? ORDER BY year ASC, checkup_date ASC, id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  targets = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM lab_targets WHERE user_id=? ORDER BY pinned DESC, id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+
+  labs_by_code: dict[str, list[dict]] = defaultdict(list)
+  for r in lab_rows:
+    labs_by_code[r["indicator_code"]].append(r)
+
+  dual_rulers = []
+  for t in targets:
+    code = t["indicator_code"]
+    series = [x for x in labs_by_code.get(code, []) if x["value_num"] is not None]
+    if not series:
+      continue
+    nums = [float(x["value_num"]) for x in series]
+    latest = series[-1]
+    val = float(latest["value_num"])
+    st, lbl = _eval_ruler_status(val, t)
+    direction = t["direction"]
+    opt_txt = f"个人最优 <{t['optimal_max']}" if direction == "low" else f"个人最优 ≥{t['optimal_min']}"
+    clin_txt = f"临床参考 <{t['clinical_max']}" if direction == "low" else f"临床参考 ≥{t['clinical_min']}"
+    dual_rulers.append({
+        **t,
+        "value": round(val, 2),
+        "checkup_date": latest["checkup_date"],
+        "institution": latest["institution"],
+        "status": st,
+        "status_label": lbl,
+        "optimal_text": opt_txt,
+        "clinical_text": clin_txt,
+        "peak": round(max(nums), 2),
+        "min_val": round(min(nums), 2),
+        "avg": round(sum(nums) / len(nums), 2),
+        "count": len(nums),
+        "latest_notes": latest.get("notes") or t.get("notes") or "",
+        "series": [
+            {
+                "date": x["checkup_date"],
+                "year": x["year"],
+                "value": round(float(x["value_num"]), 2),
+                "institution": x["institution"],
+                "flag": x["abnormal_flag"],
+            }
+            for x in series
+        ],
+    })
+
+  # All numeric lab indicator catalog for arbitrary exploration
+  indicator_catalog = []
+  for code, rows in labs_by_code.items():
+    num_rows = [x for x in rows if x["value_num"] is not None]
+    if not num_rows:
+      continue
+    latest = num_rows[-1]
+    vals = [float(x["value_num"]) for x in num_rows]
+    indicator_catalog.append({
+        "code": code,
+        "name": latest["indicator_cn"],
+        "category": latest["category"],
+        "system_group": latest["system_group"],
+        "unit": latest["unit"],
+        "latest": round(vals[-1], 2),
+        "latest_date": latest["checkup_date"],
+        "ref_range": latest["ref_range"],
+        "abnormal_flag": latest["abnormal_flag"],
+        "count": len(vals),
+        "peak": round(max(vals), 2),
+        "avg": round(sum(vals) / len(vals), 2),
+        "series": [
+            {"date": x["checkup_date"], "year": x["year"], "value": round(float(x["value_num"]), 2)}
+            for x in num_rows
+        ],
+    })
+  indicator_catalog.sort(key=lambda x: (-x["count"], x["category"], x["code"]))
+
+  # Vitals
+  vital_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM vitals_daily WHERE user_id=? ORDER BY recorded_at ASC, id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  latest_vitals: dict[str, dict] = {}
+  for v in vital_rows:
+    latest_vitals[v["metric_type"]] = v
+
+  # Daily glucose paired series (last 90 records)
+  daily_map: dict[str, dict] = defaultdict(lambda: {"date": "", "fpg": None, "ppg": None, "sbp": None, "dbp": None, "weight": None, "steps": None, "sleep_min": None})
+  for v in vital_rows:
+    d = str(v["recorded_at"])[:10]
+    slot = daily_map[d]
+    slot["date"] = d
+    mt = v["metric_type"]
+    if mt == "fpg" or (mt == "glucose" and "空腹" in (v.get("context") or "")):
+      slot["fpg"] = round(float(v["value"]), 2)
+    elif mt in ("ppg_2h", "ppg") or (mt == "glucose" and "餐后" in (v.get("context") or "")):
+      slot["ppg"] = round(float(v["value"]), 2)
+    elif mt in ("sbp", "dbp", "weight", "steps", "sleep_min"):
+      slot[mt] = round(float(v["value"]), 1)
+  daily_series = sorted(daily_map.values(), key=lambda x: x["date"])[-90:]
+  fpg_ema = compute_ema([x["fpg"] for x in daily_series])
+  wt_ema = compute_ema([x["weight"] for x in daily_series])
+  for i, row in enumerate(daily_series):
+    row["fpg_ema"] = fpg_ema[i]
+    row["weight_ema"] = wt_ema[i]
+
+  # Tags & subjective
+  all_tags_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM daily_tags_symptoms WHERE user_id=? ORDER BY log_date DESC LIMIT 90",
+          (user_id,),
+      ).fetchall()
+  ]
+  today_tag_row = next((r for r in all_tags_rows if r["log_date"] == today_str), None)
+  today_tags = {
+      "log_date": today_str,
+      "tags": safe_json_loads(today_tag_row["tags_json"], []) if today_tag_row else [],
+      "energy_score": today_tag_row["energy_score"] if today_tag_row else 4,
+      "sleep_score": today_tag_row["sleep_score"] if today_tag_row else 4,
+      "comfort_score": today_tag_row["comfort_score"] if today_tag_row else 5,
+      "symptom_note": today_tag_row["symptom_note"] if today_tag_row else "",
+  }
+
+  # Todos (auto-populate default daily reminders for today if none exist yet and user has labs)
+  todo_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM todos WHERE user_id=? AND log_date=? ORDER BY id ASC",
+          (user_id, today_str),
+      ).fetchall()
+  ]
+  if not todo_rows and lab_rows:
+    defaults = [
+        ("早晚家庭血压测量（静息连测取均值）", "补齐日常家庭血压基线", "bp"),
+        ("晚餐后 2 小时指尖血糖监测", "观察主食结构对餐后峰值影响", "glucose"),
+        ("中等强度有氧运动 30 分钟", "餐后快走 / 游泳，目标心率 115–130 bpm", "exercise"),
+    ]
+    ts = now_ms()
+    for title, sub, kind in defaults:
+      db.execute(
+          "INSERT INTO todos(user_id, log_date, title, subtitle, done, kind, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+          (user_id, today_str, title, sub, kind, ts),
+      )
+    todo_rows = [
+        dict(r)
+        for r in db.execute(
+            "SELECT * FROM todos WHERE user_id=? AND log_date=? ORDER BY id ASC",
+            (user_id, today_str),
+        ).fetchall()
+    ]
+
+  # Medications + today's check-in state
+  med_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM medications WHERE user_id=? AND active=1 ORDER BY id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  taken_today = {
+      r["med_id"]: dict(r)
+      for r in db.execute(
+          "SELECT * FROM medication_logs WHERE user_id=? AND log_date=?",
+          (user_id, today_str),
+      ).fetchall()
+  }
+  for m in med_rows:
+    log = taken_today.get(m["id"])
+    m["taken_today"] = bool(log and log.get("status") == "taken")
+    m["side_effect_note"] = log.get("side_effect_note", "") if log else ""
+    m["low_stock"] = m["remaining_units"] <= m["warn_days"]
+
+  # Imaging & echo
+  imaging = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM imaging_records WHERE user_id=? ORDER BY exam_date DESC, id DESC",
+          (user_id,),
+      ).fetchall()
+  ]
+  echo_comparisons = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM echo_comparisons WHERE user_id=? ORDER BY id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+
+  # Report archive + files
+  reports = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM report_archive WHERE user_id=? ORDER BY year DESC, checkup_date DESC, id DESC",
+          (user_id,),
+      ).fetchall()
+  ]
+  files = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM report_files WHERE user_id=? ORDER BY year DESC, orig_name ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  files_by_report: dict[int, list[dict]] = defaultdict(list)
+  unlinked_files = []
+  for f in files:
+    if f.get("report_id"):
+      files_by_report[f["report_id"]].append(f)
+    else:
+      unlinked_files.append(f)
+  for rep in reports:
+    rep["files"] = files_by_report.get(rep["id"], [])
+
+  # Meals, Rechecks, Experiments, Interventions, AI Chat
+  meals = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM meals_logs WHERE user_id=? ORDER BY eaten_at DESC, id DESC LIMIT 40",
+          (user_id,),
+      ).fetchall()
+  ]
+  recheck_items = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM recheck_items WHERE user_id=? ORDER BY done ASC, interval_days ASC, id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  experiments = []
+  for r in db.execute("SELECT * FROM experiments WHERE user_id=? ORDER BY id DESC LIMIT 10", (user_id,)).fetchall():
+    item = dict(r)
+    item["days"] = safe_json_loads(item.pop("days_json", "[]"), [])
+    experiments.append(item)
+  interventions = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM interventions WHERE user_id=? ORDER BY event_date ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  ai_messages = []
+  for r in db.execute("SELECT * FROM ai_messages WHERE user_id=? ORDER BY id ASC LIMIT 50", (user_id,)).fetchall():
+    m = dict(r)
+    m["citations"] = safe_json_loads(m.pop("citations_json", "[]"), [])
+    ai_messages.append(m)
+
+  tag_impacts = compute_tag_impacts(vital_rows, all_tags_rows)
+  baseline_alerts = compute_dynamic_baselines(vital_rows)
+  llm_cfg = load_llm_config()
+
+  return {
+      "account": {"user_id": user_id, "username": username, "is_admin": is_admin},
+      "profile": profile,
+      "settings": {
+          "webhook_token": settings.get("webhook_token", ""),
+          "last_apple_sync_at": settings.get("last_apple_sync_at", 0),
+          "llm_configured": llm_cfg["configured"],
+          "llm_engine": f"{llm_cfg['provider']}:{llm_cfg['model']}" if llm_cfg["configured"] else "local-grounded",
+      },
+      "counts": {
+          "labs": len(lab_rows),
+          "reports": len(reports),
+          "files": len(files),
+          "vitals": len(vital_rows),
+          "indicators": len(indicator_catalog),
+      },
+      "latest_vitals": latest_vitals,
+      "daily_series": daily_series,
+      "today_tags": today_tags,
+      "todos": todo_rows,
+      "medications": med_rows,
+      "dual_rulers": dual_rulers,
+      "indicator_catalog": indicator_catalog,
+      "imaging": imaging,
+      "echo_comparisons": echo_comparisons,
+      "reports": reports,
+      "unlinked_files": unlinked_files,
+      "meals": meals,
+      "recheck_items": recheck_items,
+      "experiments": experiments,
+      "interventions": interventions,
+      "tag_impacts": tag_impacts,
+      "baseline_alerts": baseline_alerts,
+      "ai_messages": ai_messages,
+  }
+
+
+def _render_docx_as_html(path: Path, title: str) -> bytes:
+  with zipfile.ZipFile(path) as z:
+    root = ET.fromstring(z.read("word/document.xml"))
+  paras = []
+  for p in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
+    txt = "".join(t.text or "" for t in p.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")).strip()
+    if txt:
+      if re.match(r"^[一二三四五六七八九十]+、|^\d+\.\s", txt) and len(txt) < 42:
+        paras.append(f"<h2>{html.escape(txt)}</h2>")
+      else:
+        paras.append(f"<p>{html.escape(txt)}</p>")
+  doc = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{html.escape(title)}</title>
+  <style>body{{font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;max-width:740px;margin:0 auto;padding:24px 20px 60px;line-height:1.7;color:#1c1c1e;background:#fff}}h1{{font-size:22px;margin:0 0 18px;padding-bottom:12px;border-bottom:1px solid #e5e5ea}}h2{{font-size:17px;margin:22px 0 8px;color:#007aff}}p{{font-size:15px;margin:0 0 10px}}</style>
+  </head><body><h1>{html.escape(title)}</h1>{"".join(paras)}</body></html>"""
+  return doc.encode("utf-8")
+
+
+def _render_mht_as_html(path: Path) -> bytes:
+  raw = path.read_bytes()
+  msg = email.message_from_bytes(raw)
+  if msg.is_multipart():
+    for part in msg.walk():
+      if part.get_content_type() == "text/html":
+        payload = part.get_payload(decode=True)
+        if payload:
+          charset = part.get_content_charset() or "utf-8"
+          try:
+            text = payload.decode(charset, errors="replace")
+          except LookupError:
+            text = payload.decode("gb18030", errors="replace")
+          return text.encode("utf-8")
+  return raw
+
+
+def _parse_apple_health_payload(payload: dict) -> list[dict]:
+  """Accept both Health Auto Export format and simplified iOS Shortcuts payloads."""
+  out = []
+  name_map = {
+      "blood_glucose": ("fpg", "mmol/L"),
+      "bloodglucose": ("fpg", "mmol/L"),
+      "glucose": ("fpg", "mmol/L"),
+      "fpg": ("fpg", "mmol/L"),
+      "ppg": ("ppg_2h", "mmol/L"),
+      "ppg_2h": ("ppg_2h", "mmol/L"),
+      "weight_body_mass": ("weight", "kg"),
+      "body_mass": ("weight", "kg"),
+      "weight": ("weight", "kg"),
+      "step_count": ("steps", "步"),
+      "steps": ("steps", "步"),
+      "resting_heart_rate": ("rhr", "bpm"),
+      "heart_rate": ("pulse", "bpm"),
+      "heart_rate_variability": ("hrv", "ms"),
+      "hrv": ("hrv", "ms"),
+      "sleep_analysis": ("sleep_min", "min"),
+      "sleep_min": ("sleep_min", "min"),
+      "apple_exercise_time": ("exercise_min", "min"),
+      "exercise_min": ("exercise_min", "min"),
+      "blood_pressure_systolic": ("sbp", "mmHg"),
+      "sbp": ("sbp", "mmHg"),
+      "blood_pressure_diastolic": ("dbp", "mmHg"),
+      "dbp": ("dbp", "mmHg"),
+  }
+
+  # Format A: Health Auto Export { data: { metrics: [ { name, units, data: [...] } ] } }
+  hae_metrics = ((payload.get("data") or {}).get("metrics")) if isinstance(payload.get("data"), dict) else None
+  if isinstance(hae_metrics, list):
+    for m in hae_metrics:
+      mname = str(m.get("name") or "").lower().strip()
+      units = str(m.get("units") or "").strip()
+      for pt in m.get("data") or []:
+        dt = str(pt.get("date") or datetime.now().isoformat(timespec="seconds")).replace(" ", "T")[:19]
+        if mname in ("blood_pressure", "bloodpressure"):
+          if pt.get("systolic") is not None:
+            out.append({"recorded_at": dt, "metric_type": "sbp", "value": float(pt["systolic"]), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
+          if pt.get("diastolic") is not None:
+            out.append({"recorded_at": dt, "metric_type": "dbp", "value": float(pt["diastolic"]), "unit": "mmHg", "context": "Apple Health", "source": "apple_health"})
+          continue
+        mapped = name_map.get(mname)
+        if not mapped:
+          continue
+        qty = pt.get("qty", pt.get("Avg", pt.get("value")))
+        if qty is None:
+          continue
+        val = float(qty)
+        mtype, def_unit = mapped
+        if mtype == "fpg" and units.lower() == "mg/dl":
+          val = round(val / 18.0, 2)
+          units = "mmol/L"
+        elif mtype == "weight" and units.lower() in ("lb", "lbs"):
+          val = round(val * 0.453592, 2)
+          units = "kg"
+        elif mtype == "sleep_min" and units.lower() in ("hr", "hours", "h"):
+          val = round(val * 60, 0)
+          units = "min"
+        out.append({"recorded_at": dt, "metric_type": mtype, "value": val, "unit": units or def_unit, "context": str(pt.get("context") or "Apple Health"), "source": "apple_health"})
+    return out
+
+  # Format B: Simple iOS Shortcuts { metrics: [...] } or single object
+  items = payload.get("metrics") if isinstance(payload.get("metrics"), list) else [payload]
+  for item in items:
+    if not isinstance(item, dict):
+      continue
+    raw_type = str(item.get("metric_type") or item.get("type") or "").lower().strip()
+    mapped = name_map.get(raw_type)
+    mtype = mapped[0] if mapped else raw_type
+    if not mtype or item.get("value") is None:
+      continue
+    dt = str(item.get("recorded_at") or item.get("date") or datetime.now().isoformat(timespec="seconds")).replace(" ", "T")[:19]
+    out.append({
+        "recorded_at": dt,
+        "metric_type": mtype,
+        "value": float(item["value"]),
+        "unit": str(item.get("unit") or (mapped[1] if mapped else "")),
+        "context": str(item.get("context") or "快捷指令同步"),
+        "source": "apple_health",
+    })
+  return out
+
+
+def _origin_allowed(origin: str | None) -> bool:
+  if not origin:
+    return False
+  if origin in ALLOWED_ORIGINS:
+    return True
+  if ALLOW_LOCAL_ORIGINS and re.match(r"^http://(127\.0\.0\.1|localhost)(:\d+)?$", origin):
+    return True
+  return False
+
+
+class Handler(BaseHTTPRequestHandler):
+  def log_message(self, format, *args):
+    pass
+
+  def _cors_headers(self):
+    origin = self.headers.get("Origin")
+    if _origin_allowed(origin):
+      self.send_header("Access-Control-Allow-Origin", origin)
+      self.send_header("Vary", "Origin")
+      self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+      self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, Client-Id, Device-Key, X-Health-Token")
+      self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Type")
+
+  def send_json(self, status: int, value):
+    body = b"" if status == 204 else json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    self.send_response(status)
+    self._cors_headers()
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("Content-Type", "application/json; charset=utf-8")
+    self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+
+  def send_bytes(self, status: int, body: bytes, content_type: str, filename: str = ""):
+    self.send_response(status)
+    self._cors_headers()
+    self.send_header("Cache-Control", "private, no-store")
+    self.send_header("Content-Type", content_type)
+    if filename:
+      encoded = urllib.parse.quote(filename)
+      self.send_header("Content-Disposition", f"inline; filename*=UTF-8''{encoded}")
+    self.send_header("Content-Length", str(len(body)))
+    self.end_headers()
+    self.wfile.write(body)
+
+  def read_json_body(self):
+    try:
+      length = int(self.headers.get("Content-Length", "0"))
+    except ValueError:
+      return None
+    if not 0 < length <= MAX_BODY:
+      return None
+    try:
+      return json.loads(self.rfile.read(length).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+      return None
+
+  def require_user(self):
+    auth = authenticate_alist(
+        self.headers.get("Authorization", ""),
+        self.headers.get("Client-Id", ""),
+        self.headers.get("Device-Key", ""),
+    )
+    if auth is None:
+      self.send_json(401, {"error": "authentication_failed"})
+    return auth
+
+  def do_OPTIONS(self):
+    self.send_json(204, {})
+
+  def do_GET(self):
+    parsed = urlparse(self.path)
+    path = parsed.path
+    qs = parse_qs(parsed.query)
+
+    if path == "/health/v1/healthz":
+      return self.send_json(200, {"ok": True, "service": "garden-health-api"})
+
+    user = self.require_user()
+    if user is None:
+      return
+    user_id, username, is_admin = user
+
+    if path == "/health/v1/bootstrap":
+      with connect(DB_PATH) as db:
+        data = build_bootstrap(db, user_id, username, is_admin)
+      return self.send_json(200, data)
+
+    if path == "/health/v1/export":
+      fmt = (qs.get("format", ["json"])[0] or "json").lower()
+      with connect(DB_PATH) as db:
+        data = build_bootstrap(db, user_id, username, is_admin)
+      if fmt == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(["类型", "日期", "分类", "指标", "代码", "数值", "文本", "单位", "参考范围", "状态", "机构/来源", "备注"])
+        with connect(DB_PATH) as db:
+          for r in db.execute("SELECT * FROM lab_results WHERE user_id=? ORDER BY year ASC, checkup_date ASC", (user_id,)):
+            writer.writerow(["体检检验", r["checkup_date"], r["category"], r["indicator_cn"], r["indicator_code"], r["value_num"], r["value_text"], r["unit"], r["ref_range"], r["abnormal_flag"], r["institution"], r["notes"]])
+          for v in db.execute("SELECT * FROM vitals_daily WHERE user_id=? ORDER BY recorded_at ASC", (user_id,)):
+            writer.writerow(["日常体征", v["recorded_at"], "日常监测", v["metric_type"], v["metric_type"], v["value"], "", v["unit"], "", v["context"], v["source"], v["note"]])
+        body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+        return self.send_bytes(200, body, "text/csv; charset=utf-8", f"ai-health-export-{date.today().isoformat()}.csv")
+      body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
+      return self.send_bytes(200, body, "application/json; charset=utf-8", f"ai-health-backup-{date.today().isoformat()}.json")
+
+    m_file = re.fullmatch(r"/health/v1/files/(\d+)", path)
+    if m_file:
+      file_id = int(m_file.group(1))
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT * FROM report_files WHERE id=? AND user_id=?", (file_id, user_id)).fetchone()
+      if not row:
+        return self.send_json(404, {"error": "file_not_found"})
+      user_root = (FILES_ROOT / str(user_id)).resolve()
+      target = (user_root / row["rel_path"]).resolve()
+      if not str(target).startswith(str(user_root) + os.sep) or not target.is_file():
+        return self.send_json(404, {"error": "file_missing_on_disk"})
+      render = (qs.get("render", [""])[0] or "").lower()
+      ext = target.suffix.lower()
+      if render == "html" and ext == ".docx":
+        return self.send_bytes(200, _render_docx_as_html(target, row["orig_name"]), "text/html; charset=utf-8")
+      if render == "html" and ext == ".mht":
+        return self.send_bytes(200, _render_mht_as_html(target), "text/html; charset=utf-8")
+      mime = row["mime_type"] or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+      return self.send_bytes(200, target.read_bytes(), mime, row["orig_name"])
+
+    return self.send_json(404, {"error": "not_found"})
+
+  def do_POST(self):
+    parsed = urlparse(self.path)
+    path = parsed.path
+
+    # Dedicated Apple Health Webhook authenticated by per-user Bearer token
+    if path == "/health/v1/webhook/apple-health":
+      auth_hdr = self.headers.get("Authorization", "")
+      token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else self.headers.get("X-Health-Token", "").strip()
+      if not token:
+        return self.send_json(401, {"error": "missing_webhook_token"})
+      payload = self.read_json_body()
+      if not isinstance(payload, dict):
+        return self.send_json(400, {"error": "invalid_json"})
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT user_id FROM user_settings WHERE webhook_token=?", (token,)).fetchone()
+        if not row:
+          return self.send_json(401, {"error": "invalid_webhook_token"})
+        uid = row["user_id"]
+        records = _parse_apple_health_payload(payload)
+        ts = now_ms()
+        inserted = 0
+        for rec in records:
+          db.execute(
+              """INSERT OR REPLACE INTO vitals_daily
+                 (user_id, recorded_at, metric_type, value, unit, context, source, note, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, '', ?)""",
+              (uid, rec["recorded_at"], rec["metric_type"], rec["value"], rec["unit"], rec["context"], rec["source"], ts),
+          )
+          inserted += 1
+        db.execute("UPDATE user_settings SET last_apple_sync_at=?, updated_at=? WHERE user_id=?", (ts, ts, uid))
+      return self.send_json(200, {"ok": True, "ingested": inserted, "synced_at": ts})
+
+    user = self.require_user()
+    if user is None:
+      return
+    user_id, username, is_admin = user
+    data = self.read_json_body()
+    if data is None:
+      return self.send_json(400, {"error": "invalid_json"})
+    ts = now_ms()
+    today_str = date.today().isoformat()
+
+    if path == "/health/v1/vitals":
+      items = data.get("items") if isinstance(data.get("items"), list) else [data]
+      saved = 0
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        for item in items:
+          mtype = str(item.get("metric_type") or "").strip()
+          if not mtype or item.get("value") is None:
+            continue
+          val = float(item["value"])
+          rec_at = str(item.get("recorded_at") or datetime.now().isoformat(timespec="seconds"))[:19]
+          unit = str(item.get("unit") or "").strip()
+          ctx = str(item.get("context") or "自录").strip()
+          note = str(item.get("note") or "").strip()
+          db.execute(
+              """INSERT OR REPLACE INTO vitals_daily
+                 (user_id, recorded_at, metric_type, value, unit, context, source, note, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, 'manual', ?, ?)""",
+              (user_id, rec_at, mtype, val, unit, ctx, note, ts),
+          )
+          saved += 1
+      return self.send_json(200, {"ok": True, "saved": saved})
+
+    if path == "/health/v1/tags":
+      log_date = str(data.get("log_date") or today_str)[:10]
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        existing = db.execute("SELECT * FROM daily_tags_symptoms WHERE user_id=? AND log_date=?", (user_id, log_date)).fetchone()
+        tags = data["tags"] if isinstance(data.get("tags"), list) else (safe_json_loads(existing["tags_json"], []) if existing else [])
+        energy = int(data.get("energy_score", existing["energy_score"] if existing else 4))
+        sleep = int(data.get("sleep_score", existing["sleep_score"] if existing else 4))
+        comfort = int(data.get("comfort_score", existing["comfort_score"] if existing else 5))
+        note = str(data.get("symptom_note", existing["symptom_note"] if existing else ""))
+        db.execute(
+            """INSERT INTO daily_tags_symptoms (user_id, log_date, tags_json, energy_score, sleep_score, comfort_score, symptom_note, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(user_id, log_date) DO UPDATE SET
+                 tags_json=excluded.tags_json, energy_score=excluded.energy_score,
+                 sleep_score=excluded.sleep_score, comfort_score=excluded.comfort_score,
+                 symptom_note=excluded.symptom_note, updated_at=excluded.updated_at""",
+            (user_id, log_date, json.dumps(tags, ensure_ascii=False), energy, sleep, comfort, note, ts),
+        )
+      return self.send_json(200, {"ok": True, "tags": tags, "energy_score": energy, "sleep_score": sleep, "comfort_score": comfort, "symptom_note": note})
+
+    if path == "/health/v1/todos":
+      title = str(data.get("title") or "").strip()
+      if not title:
+        return self.send_json(400, {"error": "title_required"})
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            "INSERT INTO todos(user_id, log_date, title, subtitle, done, kind, created_at) VALUES (?, ?, ?, ?, 0, ?, ?)",
+            (user_id, str(data.get("log_date") or today_str)[:10], title, str(data.get("subtitle") or ""), str(data.get("kind") or "daily"), ts),
+        )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid})
+
+    if path == "/health/v1/meals/analyze":
+      res = analyze_meal(
+          str(data.get("description") or ""),
+          str(data.get("image_base64") or ""),
+          str(data.get("mime_type") or "image/jpeg"),
+      )
+      return self.send_json(200, res)
+
+    if path == "/health/v1/meals":
+      title = str(data.get("title") or "").strip()
+      if not title:
+        return self.send_json(400, {"error": "title_required"})
+      photo_file_id = None
+      img_b64 = str(data.get("image_base64") or "").strip()
+      if img_b64:
+        raw_bytes = base64.b64decode(img_b64)
+        ext = ".jpg" if "jpeg" in str(data.get("mime_type") or "jpeg") else ".png"
+        rel = f"meals/{today_str}-{ts}{ext}"
+        dest = (FILES_ROOT / str(user_id) / rel).resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(raw_bytes)
+        with connect(DB_PATH) as db:
+          cur = db.execute(
+              "INSERT INTO report_files(user_id, report_id, rel_path, orig_name, mime_type, size_bytes, category, year, created_at) VALUES (?, NULL, ?, ?, ?, ?, 'meal_photo', ?, ?)",
+              (user_id, rel, Path(rel).name, str(data.get("mime_type") or "image/jpeg"), len(raw_bytes), date.today().year, ts),
+          )
+          photo_file_id = cur.lastrowid
+
+      carbs = float(data.get("est_carbs_g", 40))
+      protein = float(data.get("est_protein_g", 20))
+      fat = float(data.get("est_fat_g", 12))
+      kcal = float(data.get("est_kcal", 420))
+      ppg = float(data["ppg_2h"]) if data.get("ppg_2h") not in (None, "") else None
+      if ppg is not None:
+        score = max(35, min(98, round(105 - max(0, ppg - 6.0) * 14)))
+      else:
+        score = max(45, min(96, round(92 - max(0, carbs - 40) * 0.6)))
+      remind_at = ts + 2 * 3600 * 1000 if data.get("enable_reminder", True) else None
+      eaten_at = str(data.get("eaten_at") or datetime.now().isoformat(timespec="minutes"))[:16]
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            """INSERT INTO meals_logs
+               (user_id, eaten_at, meal_type, title, photo_file_id, ai_summary,
+                est_carbs_g, est_protein_g, est_fat_g, est_kcal, ppg_2h, meal_score, remind_at, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (user_id, eaten_at, str(data.get("meal_type") or "正餐"), title, photo_file_id, str(data.get("ai_summary") or ""), carbs, protein, fat, kcal, ppg, score, remind_at, ts),
+        )
+        if ppg is not None:
+          db.execute(
+              "INSERT OR REPLACE INTO vitals_daily(user_id, recorded_at, metric_type, value, unit, context, source, note, created_at) VALUES (?, ?, 'ppg_2h', ?, 'mmol/L', '餐后2h', 'meal', ?, ?)",
+              (user_id, eaten_at + ":00", ppg, title, ts),
+          )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid, "meal_score": score, "remind_at": remind_at})
+
+    if path == "/health/v1/meds":
+      name = str(data.get("name") or "").strip()
+      if not name:
+        return self.send_json(400, {"error": "name_required"})
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            "INSERT INTO medications(user_id, name, dose, schedule_time, remaining_units, total_units, warn_days, notes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (user_id, name, str(data.get("dose") or ""), str(data.get("schedule_time") or "每日一次"), int(data.get("remaining_units", 30)), int(data.get("total_units", 30)), int(data.get("warn_days", 7)), str(data.get("notes") or ""), ts),
+        )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid})
+
+    m_med_toggle = re.fullmatch(r"/health/v1/meds/(\d+)/toggle", path)
+    if m_med_toggle:
+      med_id = int(m_med_toggle.group(1))
+      side_effect = str(data.get("side_effect_note") or "")
+      with connect(DB_PATH) as db:
+        med = db.execute("SELECT * FROM medications WHERE id=? AND user_id=?", (med_id, user_id)).fetchone()
+        if not med:
+          return self.send_json(404, {"error": "med_not_found"})
+        existing = db.execute("SELECT * FROM medication_logs WHERE user_id=? AND med_id=? AND log_date=?", (user_id, med_id, today_str)).fetchone()
+        if existing and existing["status"] == "taken":
+          db.execute("DELETE FROM medication_logs WHERE id=?", (existing["id"],))
+          new_rem = min(med["total_units"], med["remaining_units"] + 1)
+          taken = False
+        else:
+          db.execute(
+              "INSERT OR REPLACE INTO medication_logs(user_id, med_id, log_date, taken_at, status, side_effect_note) VALUES (?, ?, ?, ?, 'taken', ?)",
+              (user_id, med_id, today_str, ts, side_effect),
+          )
+          new_rem = max(0, med["remaining_units"] - 1)
+          taken = True
+        db.execute("UPDATE medications SET remaining_units=? WHERE id=?", (new_rem, med_id))
+      return self.send_json(200, {"ok": True, "taken_today": taken, "remaining_units": new_rem})
+
+    if path == "/health/v1/rechecks":
+      title = str(data.get("title") or "").strip()
+      if not title:
+        return self.send_json(400, {"error": "title_required"})
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            "INSERT INTO recheck_items(user_id, title, category, interval_days, due_label, notes) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, title, str(data.get("category") or "专科复查"), int(data.get("interval_days", 90)), str(data.get("due_label") or "建议复查"), str(data.get("notes") or "")),
+        )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid})
+
+    if path == "/health/v1/labs/ocr":
+      res = ocr_lab_report(
+          str(data.get("raw_text") or ""),
+          str(data.get("image_base64") or ""),
+          str(data.get("mime_type") or "image/jpeg"),
+          str(data.get("filename") or ""),
+      )
+      return self.send_json(200, res)
+
+    if path == "/health/v1/labs":
+      items = data.get("items") if isinstance(data.get("items"), list) else [data]
+      cdate = str(data.get("checkup_date") or today_str)[:16]
+      inst = str(data.get("institution") or "门诊复查").strip()
+      yr_m = re.search(r"(19\d{2}|20\d{2})", cdate)
+      yr = int(yr_m.group(1)) if yr_m else date.today().year
+      report_id = None
+      file_b64 = str(data.get("file_base64") or "").strip()
+      fname = str(data.get("filename") or "").strip()
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        summary = "、".join(f"{it.get('indicator_code') or it.get('indicator_cn')} {it.get('value_num') or it.get('value_text')}" for it in items[:5])
+        if file_b64 or len(items) >= 1:
+          cur = db.execute(
+              "INSERT INTO report_archive(user_id, checkup_date, year, institution, title, summary, status, orig_filenames, created_at) VALUES (?, ?, ?, ?, ?, ?, '已录入', ?, ?)",
+              (user_id, cdate, yr, inst, f"{cdate} · {inst}", summary or "手工/OCR 校对录入", fname, ts),
+          )
+          report_id = cur.lastrowid
+        if file_b64 and fname:
+          safe_name = re.sub(r"[^\w.\u4e00-\u9fff-]+", "_", Path(fname).name)
+          rel = f"uploads/{yr}/{ts}-{safe_name}"
+          dest = (FILES_ROOT / str(user_id) / rel).resolve()
+          dest.parent.mkdir(parents=True, exist_ok=True)
+          raw_bytes = base64.b64decode(file_b64)
+          dest.write_bytes(raw_bytes)
+          db.execute(
+              "INSERT INTO report_files(user_id, report_id, rel_path, orig_name, mime_type, size_bytes, category, year, created_at) VALUES (?, ?, ?, ?, ?, ?, '门诊上传', ?, ?)",
+              (user_id, report_id, rel, fname, str(data.get("mime_type") or "application/octet-stream"), len(raw_bytes), yr, ts),
+          )
+        saved = 0
+        for it in items:
+          cn = str(it.get("indicator_cn") or "").strip()
+          code = str(it.get("indicator_code") or cn).strip()
+          if not cn:
+            continue
+          val_num = float(it["value_num"]) if it.get("value_num") not in (None, "") else None
+          cat = str(it.get("category") or "其他").strip()
+          db.execute(
+              """INSERT INTO lab_results
+                 (user_id, source_record_id, checkup_date, year, institution, category, system_group,
+                  indicator_cn, indicator_code, value_num, value_text, unit, ref_range, abnormal_flag,
+                  notes, report_id, source, created_at)
+                 VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ocr', ?)""",
+              (user_id, cdate, yr, inst, cat, map_system_group(cat), cn, code, val_num, str(it.get("value_text") or ""), str(it.get("unit") or ""), str(it.get("ref_range") or ""), str(it.get("abnormal_flag") or "正常"), str(it.get("notes") or ""), report_id, ts),
+          )
+          saved += 1
+      return self.send_json(200, {"ok": True, "saved": saved, "report_id": report_id})
+
+    if path == "/health/v1/interventions":
+      label = str(data.get("label") or "").strip()
+      ev_date = str(data.get("event_date") or today_str)[:10]
+      if not label:
+        return self.send_json(400, {"error": "label_required"})
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            "INSERT INTO interventions(user_id, event_date, label, category, notes, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (user_id, ev_date, label, str(data.get("category") or "lifestyle"), str(data.get("notes") or ""), ts),
+        )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid})
+
+    if path == "/health/v1/experiments":
+      title = str(data.get("title") or "").strip()
+      if not title:
+        return self.send_json(400, {"error": "title_required"})
+      with connect(DB_PATH) as db:
+        cur = db.execute(
+            "INSERT INTO experiments(user_id, title, hypothesis, target_metric, start_date, duration_days, status, days_json, created_at) VALUES (?, ?, ?, ?, ?, ?, 'active', '[]', ?)",
+            (user_id, title, str(data.get("hypothesis") or ""), str(data.get("target_metric") or "ppg_2h"), str(data.get("start_date") or today_str)[:10], int(data.get("duration_days", 7)), ts),
+        )
+      return self.send_json(200, {"ok": True, "id": cur.lastrowid})
+
+    if path == "/health/v1/ai/chat":
+      q = str(data.get("question") or "").strip()
+      if not q:
+        return self.send_json(400, {"error": "question_required"})
+      with connect(DB_PATH) as db:
+        snapshot = build_bootstrap(db, user_id, username, is_admin)
+        history = snapshot.get("ai_messages") or []
+        ans = answer_health_question(q, snapshot, history)
+        db.execute("INSERT INTO ai_messages(user_id, role, content, citations_json, created_at) VALUES (?, 'user', ?, '[]', ?)", (user_id, q, ts))
+        db.execute(
+            "INSERT INTO ai_messages(user_id, role, content, citations_json, created_at) VALUES (?, 'ai', ?, ?, ?)",
+            (user_id, ans["reply"], json.dumps(ans.get("citations") or [], ensure_ascii=False), ts + 1),
+        )
+      return self.send_json(200, ans)
+
+    if path == "/health/v1/webhook/rotate":
+      new_token = secrets.token_urlsafe(32)
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        db.execute("UPDATE user_settings SET webhook_token=?, updated_at=? WHERE user_id=?", (new_token, ts, user_id))
+      return self.send_json(200, {"ok": True, "webhook_token": new_token})
+
+    if path == "/health/v1/import/csv":
+      csv_text = str(data.get("csv_text") or "")
+      if not csv_text.strip():
+        return self.send_json(400, {"error": "empty_csv"})
+      reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+      imported = 0
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        for row in reader:
+          if "Indicator_CN" in row or "指标" in row:
+            cn = (row.get("Indicator_CN") or row.get("指标") or "").strip()
+            if not cn:
+              continue
+            code = (row.get("Indicator_Code") or row.get("代码") or cn).strip()
+            cdate = (row.get("Checkup_Date") or row.get("日期") or today_str).strip()
+            yr_m = re.search(r"(19\d{2}|20\d{2})", cdate)
+            yr = int(yr_m.group(1)) if yr_m else date.today().year
+            v_raw = (row.get("Value_Num") or row.get("数值") or "").strip()
+            v_num = float(v_raw) if v_raw else None
+            cat = (row.get("Category") or row.get("分类") or "其他").strip()
+            db.execute(
+                """INSERT INTO lab_results(user_id, source_record_id, checkup_date, year, institution, category, system_group,
+                   indicator_cn, indicator_code, value_num, value_text, unit, ref_range, abnormal_flag, notes, source, created_at)
+                   VALUES (?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'csv_import', ?)""",
+                (user_id, cdate, yr, (row.get("Institution") or row.get("机构/来源") or "").strip(), cat, map_system_group(cat), cn, code, v_num, (row.get("Value_Text") or "").strip(), (row.get("Unit") or row.get("单位") or "").strip(), (row.get("Ref_Range") or row.get("参考范围") or "").strip(), (row.get("Abnormal_Flag") or row.get("状态") or "正常").strip(), (row.get("Notes") or row.get("备注") or "").strip(), ts),
+            )
+            imported += 1
+          elif "Value" in row and "Date" in row:
+            val = float(row["Value"])
+            rec_at = f"{row['Date'].strip()}T{(row.get('Time') or '08:30:00').strip()}"
+            hk = row.get("HealthKit_Type", "")
+            mt = "fpg" if "Glucose" in hk else ("sbp" if "Systolic" in hk else ("dbp" if "Diastolic" in hk else ("weight" if "BodyMass" in hk and "Index" not in hk else "other")))
+            db.execute(
+                "INSERT OR REPLACE INTO vitals_daily(user_id, recorded_at, metric_type, value, unit, context, source, note, created_at) VALUES (?, ?, ?, ?, ?, 'CSV导入', 'csv_import', ?, ?)",
+                (user_id, rec_at, mt, val, (row.get("Unit") or "").strip(), (row.get("Note") or "").strip(), ts),
+            )
+            imported += 1
+      return self.send_json(200, {"ok": True, "imported": imported})
+
+    return self.send_json(404, {"error": "not_found"})
+
+  def do_PATCH(self):
+    parsed = urlparse(self.path)
+    path = parsed.path
+    user = self.require_user()
+    if user is None:
+      return
+    user_id, _, _ = user
+    data = self.read_json_body()
+    if data is None:
+      return self.send_json(400, {"error": "invalid_json"})
+
+    m_todo = re.fullmatch(r"/health/v1/todos/(\d+)", path)
+    if m_todo:
+      tid = int(m_todo.group(1))
+      with connect(DB_PATH) as db:
+        db.execute("UPDATE todos SET done=? WHERE id=? AND user_id=?", (1 if data.get("done") else 0, tid, user_id))
+      return self.send_json(200, {"ok": True})
+
+    m_recheck = re.fullmatch(r"/health/v1/rechecks/(\d+)", path)
+    if m_recheck:
+      rid = int(m_recheck.group(1))
+      done = 1 if data.get("done") else 0
+      with connect(DB_PATH) as db:
+        db.execute("UPDATE recheck_items SET done=?, last_done_date=? WHERE id=? AND user_id=?", (done, date.today().isoformat() if done else "", rid, user_id))
+      return self.send_json(200, {"ok": True})
+
+    m_med = re.fullmatch(r"/health/v1/meds/(\d+)", path)
+    if m_med:
+      mid = int(m_med.group(1))
+      with connect(DB_PATH) as db:
+        if "remaining_units" in data:
+          db.execute("UPDATE medications SET remaining_units=? WHERE id=? AND user_id=?", (int(data["remaining_units"]), mid, user_id))
+        if "active" in data:
+          db.execute("UPDATE medications SET active=? WHERE id=? AND user_id=?", (1 if data["active"] else 0, mid, user_id))
+      return self.send_json(200, {"ok": True})
+
+    m_exp = re.fullmatch(r"/health/v1/experiments/(\d+)", path)
+    if m_exp:
+      eid = int(m_exp.group(1))
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT * FROM experiments WHERE id=? AND user_id=?", (eid, user_id)).fetchone()
+        if not row:
+          return self.send_json(404, {"error": "experiment_not_found"})
+        days = safe_json_loads(row["days_json"], [])
+        if "add_day" in data and isinstance(data["add_day"], dict):
+          d = data["add_day"]
+          days = [x for x in days if x.get("date") != d.get("date")]
+          days.append({"date": str(d.get("date") or date.today().isoformat())[:10], "arm": str(d.get("arm") or "experiment"), "value": float(d["value"])})
+          days.sort(key=lambda x: x["date"])
+        status = str(data.get("status") or row["status"])
+        db.execute("UPDATE experiments SET days_json=?, status=? WHERE id=? AND user_id=?", (json.dumps(days, ensure_ascii=False), status, eid, user_id))
+      return self.send_json(200, {"ok": True, "days": days, "status": status})
+
+    return self.send_json(404, {"error": "not_found"})
+
+  def do_DELETE(self):
+    parsed = urlparse(self.path)
+    path = parsed.path
+    user = self.require_user()
+    if user is None:
+      return
+    user_id, _, _ = user
+
+    if path == "/health/v1/ai/chat":
+      with connect(DB_PATH) as db:
+        db.execute("DELETE FROM ai_messages WHERE user_id=?", (user_id,))
+      return self.send_json(200, {"ok": True})
+
+    m_v = re.fullmatch(r"/health/v1/vitals/(\d+)", path)
+    if m_v:
+      with connect(DB_PATH) as db:
+        db.execute("DELETE FROM vitals_daily WHERE id=? AND user_id=?", (int(m_v.group(1)), user_id))
+      return self.send_json(200, {"ok": True})
+
+    return self.send_json(404, {"error": "not_found"})
+
+
+if __name__ == "__main__":
+  initialize_database(DB_PATH)
+  FILES_ROOT.mkdir(parents=True, exist_ok=True)
+  host = os.environ.get("GARDEN_HEALTH_HOST", "127.0.0.1")
+  port = int(os.environ.get("GARDEN_HEALTH_PORT", "8792"))
+  ThreadingHTTPServer((host, port), Handler).serve_forever()

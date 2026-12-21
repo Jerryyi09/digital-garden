@@ -181,9 +181,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log("No standalone HTML directory found; skipped.")
   }
 
-  // Keep the PWA outside Quartz routing and scope its service worker to this app.
-  const audiobooksSource = path.join(projectRoot, "studio", "audiobooks")
-  if (await pathExists(audiobooksSource)) {
-    await copyDir(audiobooksSource, path.join(projectRoot, "public", "studio", "audiobooks"))
+  // Keep standalone Studio PWAs outside Quartz routing and scope each service worker to its app.
+  for (const appName of ["audiobooks", "health"]) {
+    const appSource = path.join(projectRoot, "studio", appName)
+    if (await pathExists(appSource)) {
+      await copyDir(appSource, path.join(projectRoot, "public", "studio", appName))
+    }
   }
 }

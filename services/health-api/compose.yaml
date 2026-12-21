@@ -1,0 +1,30 @@
+services:
+  garden-health-api:
+    image: ghcr.io/home-assistant/home-assistant:latest
+    container_name: garden-health-api
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    entrypoint: /usr/local/bin/python3
+    command: /app/server.py
+    environment:
+      GARDEN_HEALTH_HOST: 0.0.0.0
+      GARDEN_HEALTH_PORT: "8792"
+      GARDEN_HEALTH_DB: /data/health.sqlite3
+      GARDEN_HEALTH_FILES: /data/files
+      GARDEN_ALIST_ME: http://alist:5244/alist/api/me
+      HEALTH_LLM_ENV_FILE: /data/llm.env
+    volumes:
+      - /home/hp/.local/lib/garden-health:/app:ro
+      - /home/hp/.local/share/garden-health:/data
+    networks:
+      - proxy_network
+
+networks:
+  proxy_network:
+    external: true
+    name: proxy_network

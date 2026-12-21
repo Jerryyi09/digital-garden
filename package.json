@@ -15,6 +15,7 @@
     "quartz": "./quartz/bootstrap-cli.mjs",
     "publish": "node scripts/publish-site.mjs",
     "deploy:audiobooks": "node scripts/deploy-audiobooks.mjs",
+    "deploy:health": "node scripts/deploy-health.mjs",
     "publish-notes": "node scripts/publish-notes.mjs",
     "build:html": "node scripts/convert-notes-to-guide-html.mjs",
     "prepare-quartz": "node scripts/regenerate-plugin-index.mjs",

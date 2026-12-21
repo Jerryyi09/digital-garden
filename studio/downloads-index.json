@@ -1,5 +1,12 @@
 [
   {
+    "title": "爱健康 · 个人健康中枢",
+    "type": "Health",
+    "description": "融合 29 年体检档案与日常血糖血压监测，支持 Apple Health 同步、双标尺趋势、复诊简报与 AI 顾问。",
+    "url": "/studio/health/",
+    "standalone": true
+  },
+  {
     "title": "有声书 · 听见一本书",
     "type": "Audiobooks",
     "description": "分类浏览家庭书库，继续上次收听。支持 MP3、M4A、M4B、倍速与最近播放。",
