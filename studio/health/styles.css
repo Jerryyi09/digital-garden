@@ -327,7 +327,13 @@ button {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
+  gap: 10px;
   padding: 4px 4px 8px;
+}
+
+.section-header > div {
+  min-width: 0;
+  flex: 1;
 }
 
 .section-title {
@@ -348,6 +354,8 @@ button {
   font-weight: 600;
   color: var(--ios-blue);
   padding: 4px 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* ==================== CARDS & SURFACES ==================== */
@@ -1620,6 +1628,257 @@ button {
   }
   .sheet-grabber { display: none; }
 }
+
+/* ==================== DAILY HEALTH DIARY (Apple Journal / Health Style) ==================== */
+
+.diary-date-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.diary-nav-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.diary-arrow-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--bg-tertiary);
+  color: var(--label-primary);
+  font-size: 20px;
+  font-weight: 500;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 0.14s var(--spring), background 0.15s ease;
+}
+.diary-arrow-btn:active { transform: scale(0.92); background: var(--separator-strong); }
+.diary-date-input {
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 0.5px solid var(--separator-strong);
+  background: var(--bg-secondary);
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  max-width: 152px;
+}
+
+.diary-week-strip {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+}
+.diary-day-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  padding: 8px 2px 7px;
+  border-radius: 14px;
+  background: var(--bg-secondary);
+  border: 0.5px solid transparent;
+  color: var(--label-primary);
+  transition: all 0.18s var(--spring);
+}
+.diary-day-pill:active { transform: scale(0.94); }
+.diary-day-pill.today {
+  border-color: rgba(0, 122, 255, 0.35);
+}
+.diary-day-pill.active {
+  background: var(--ios-blue);
+  color: #FFFFFF;
+  box-shadow: 0 3px 10px rgba(0, 122, 255, 0.28);
+}
+.diary-wk {
+  font-size: 11px;
+  font-weight: 600;
+  opacity: 0.7;
+}
+.diary-dom {
+  font-size: 15px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.1;
+}
+.diary-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 6px;
+}
+.d-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.d-dot.vitals { background: var(--ios-blue); }
+.d-dot.meals { background: var(--ios-orange); }
+.d-dot.meds { background: var(--ios-green); }
+.d-dot.tags { background: var(--ios-purple); }
+.d-dot.labs { background: var(--ios-pink); }
+.diary-day-pill.active .d-dot {
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.75);
+}
+
+.diary-legend-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--separator);
+  font-size: 11.5px;
+  color: var(--label-secondary);
+}
+.diary-legend-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 9px;
+}
+.diary-legend-items span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.diary-summary-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.diary-stat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--bg-card);
+  border: 0.5px solid var(--separator);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--label-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.diary-stat-chip b { color: var(--label-primary); }
+
+.diary-scores-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 10px 0;
+}
+.diary-score-box {
+  background: var(--bg-secondary);
+  border-radius: 12px;
+  padding: 8px 10px;
+  text-align: center;
+  border: 0.5px solid var(--separator);
+}
+.diary-score-label {
+  font-size: 11.5px;
+  color: var(--label-secondary);
+  font-weight: 600;
+}
+.diary-score-val {
+  font-size: 16px;
+  font-weight: 800;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.diary-note-input {
+  width: 100%;
+  min-height: 74px;
+  padding: 10px 12px;
+  border-radius: 13px;
+  border: 0.5px solid var(--separator-strong);
+  background: var(--bg-secondary);
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+  outline: none;
+}
+.diary-note-input:focus {
+  border-color: var(--ios-blue);
+  background: var(--bg-card);
+}
+
+.diary-meal-row {
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--bg-secondary);
+  border: 0.5px solid var(--separator);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.diary-empty {
+  padding: 14px 10px;
+  text-align: center;
+  color: var(--label-tertiary);
+  font-size: 13.5px;
+  background: var(--bg-secondary);
+  border-radius: 12px;
+}
+.diary-inline-add {
+  display: flex;
+  gap: 8px;
+  margin-top: 10px;
+}
+.diary-inline-add input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 0.5px solid var(--separator-strong);
+  background: var(--bg-secondary);
+  font-size: 14px;
+  outline: none;
+}
+.diary-inline-add input:focus {
+  border-color: var(--ios-blue);
+  background: var(--bg-card);
+}
+.diary-del-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--label-tertiary);
+  font-size: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.diary-del-btn:hover { background: var(--soft-alert-bg); color: var(--soft-alert-fg); }
+
+.diary-entry-link {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 13px 16px;
+  border-radius: 16px;
+  background: var(--bg-card);
+  border: 0.5px solid var(--separator);
+  box-shadow: var(--shadow-card);
+  text-align: left;
+  transition: transform 0.16s var(--spring);
+}
+.diary-entry-link:active { transform: scale(0.985); }
 
 /* ==================== PRINTABLE 1-PAGE CLINIC SUMMARY ==================== */
 

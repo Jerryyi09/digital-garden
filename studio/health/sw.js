@@ -1,4 +1,4 @@
-const CACHE_NAME = "garden-health-v2-network-first"
+const CACHE_NAME = "garden-health-v3-network-first"
 const SHELL_ASSETS = [
   "./",
   "./index.html",

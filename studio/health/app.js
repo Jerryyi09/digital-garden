@@ -57,6 +57,31 @@ function formatMarkdown(text) {
     .join("")
 }
 
+function todayIso() {
+  const d = new Date()
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, "0")
+  const day = String(d.getDate()).padStart(2, "0")
+  return `${y}-${m}-${day}`
+}
+
+function shiftIsoDate(iso, deltaDays) {
+  const parts = String(iso || todayIso()).split("-").map(Number)
+  const dt = new Date(parts[0], (parts[1] || 1) - 1, parts[2] || 1)
+  dt.setDate(dt.getDate() + deltaDays)
+  const y = dt.getFullYear()
+  const m = String(dt.getMonth() + 1).padStart(2, "0")
+  const d = String(dt.getDate()).padStart(2, "0")
+  return `${y}-${m}-${d}`
+}
+
+function formatIsoCN(iso) {
+  const parts = String(iso || todayIso()).split("-").map(Number)
+  const dt = new Date(parts[0], (parts[1] || 1) - 1, parts[2] || 1)
+  const days = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+  return `${dt.getFullYear()}年${dt.getMonth() + 1}月${dt.getDate()}日 · ${days[dt.getDay()]}`
+}
+
 function formatDateCN(d = new Date()) {
   const days = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
   return `${d.getMonth() + 1}月${d.getDate()}日 · ${days[d.getDay()]}`
@@ -85,6 +110,10 @@ const state = {
   loading: false,
   syncError: "",
   activeTab: "today",
+  diaryDate: todayIso(),
+  diaryData: null,
+  diaryLoading: false,
+  quickLogDate: "",
   trendsMode: "labs", // 'labs' | 'daily'
   labCategory: "all", // 'all' | 'lipids' | 'glucose' | 'liver' | 'kidney' | 'imaging'
   labChartKey: "lipids", // 'lipids' | 'fpg' | 'ggt' | 'custom:<code>'
@@ -203,6 +232,25 @@ function signOut() {
   showToast("已退出当前账号")
 }
 
+async function loadDiary(dateStr = state.diaryDate, silent = true) {
+  if (!state.auth?.token) return
+  const target = /^\d{4}-\d{2}-\d{2}$/.test(dateStr || "") ? dateStr : todayIso()
+  state.diaryDate = target
+  state.diaryLoading = true
+  if (state.activeTab === "diary" && !state.diaryData) render()
+  try {
+    const data = await apiFetch(`/diary?date=${encodeURIComponent(target)}`)
+    if (state.diaryDate === target) {
+      state.diaryData = data
+    }
+  } catch (err) {
+    if (!silent) showToast(err.message || "加载日记失败", 2800)
+  } finally {
+    state.diaryLoading = false
+    if (state.activeTab === "diary") render()
+  }
+}
+
 async function loadBootstrap(silent = false) {
   if (!state.auth?.token) {
     // Check if user is already signed in to 花园听书 on the same origin
@@ -236,6 +284,9 @@ async function loadBootstrap(silent = false) {
     writeStore(localStorage, cacheKey, snap)
     const lbl = document.getElementById("sidebarAccountLabel")
     if (lbl) lbl.textContent = snap.account?.username ? `账号：${snap.account.username}` : "账号与同步设置"
+    if (state.activeTab === "diary") {
+      await loadDiary(state.diaryDate, true)
+    }
     if (!silent) showToast("数据已同步")
   } catch (err) {
     if (err.status === 401) {
@@ -313,7 +364,9 @@ function render() {
   if (!vp) return
 
   document.querySelectorAll("[data-tab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === state.activeTab)
+    const t = btn.dataset.tab
+    const isMobileToday = btn.classList.contains("tab-btn") && t === "today" && state.activeTab === "diary"
+    btn.classList.toggle("active", t === state.activeTab || isMobileToday)
   })
 
   if (!state.auth?.token) {
@@ -334,6 +387,8 @@ function render() {
 
   if (state.activeTab === "today") {
     vp.innerHTML = renderTodayView(state.snapshot)
+  } else if (state.activeTab === "diary") {
+    vp.innerHTML = renderDiaryView(state.snapshot)
   } else if (state.activeTab === "trends") {
     vp.innerHTML = renderTrendsView(state.snapshot)
     mountActiveTrendsChart(state.snapshot)
@@ -432,6 +487,11 @@ function renderTodayView(snap) {
           <h1 class="page-title">今日摘要</h1>
         </div>
         <span class="section-meta tabular">${snap.counts?.labs || 0} 条检验 · ${snap.counts?.reports || 0} 份报告</span>
+      </div>
+
+      <div class="segmented">
+        <button type="button" class="seg-btn active" data-action="switch-today-mode" data-tab-target="today">今日摘要</button>
+        <button type="button" class="seg-btn" data-action="switch-today-mode" data-tab-target="diary">每日日记</button>
       </div>
 
       <div class="sync-bar">
@@ -577,6 +637,354 @@ function renderTodayView(snap) {
           </div>
         </div>
       </div>
+
+      <button type="button" class="diary-entry-link" data-action="open-diary-date" data-date="${todayIso()}">
+        <div style="display:flex;align-items:center;gap:12px;min-width:0">
+          <span style="width:40px;height:40px;border-radius:12px;background:var(--soft-blue-bg);color:var(--ios-blue);display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;font-size:20px">📖</span>
+          <div>
+            <div style="font-size:15.5px;font-weight:700">查看 / 编辑每日健康日记</div>
+            <div style="font-size:12.5px;color:var(--label-secondary);margin-top:2px">按日期回溯并修订三餐饮食、日常测量、服药打卡与随记</div>
+          </div>
+        </div>
+        <span style="font-size:18px;color:var(--label-tertiary);font-weight:600">›</span>
+      </button>
+    </div>
+  `
+}
+
+// =========================================================================
+// TAB 1B: DAILY HEALTH DIARY (Apple Journal / Health Style)
+// =========================================================================
+
+function buildWeekStrip(anchorIso, activeDates = {}) {
+  const today = todayIso()
+  // Center the 7-day strip on anchorIso, capped so future dates aren't stretched unnecessarily
+  const endCandidate = shiftIsoDate(anchorIso, 3)
+  const endIso = endCandidate > today ? today : endCandidate
+  const startIso = shiftIsoDate(endIso, -6)
+  const weekdays = ["日", "一", "二", "三", "四", "五", "六"]
+  const items = []
+  for (let i = 0; i < 7; i++) {
+    const iso = shiftIsoDate(startIso, i)
+    const parts = iso.split("-").map(Number)
+    const dt = new Date(parts[0], parts[1] - 1, parts[2])
+    const info = activeDates[iso] || {}
+    items.push({
+      iso,
+      wk: iso === today ? "今" : weekdays[dt.getDay()],
+      dom: parts[2],
+      isToday: iso === today,
+      isSelected: iso === anchorIso,
+      dots: {
+        vitals: (info.vitals || 0) > 0,
+        meals: (info.meals || 0) > 0,
+        meds: (info.meds || 0) > 0,
+        tags: (info.tags || 0) > 0,
+        labs: (info.labs || 0) > 0,
+      },
+    })
+  }
+  return items
+}
+
+function renderDiaryView(snap) {
+  const target = state.diaryDate || todayIso()
+  const today = todayIso()
+  const isToday = target === today
+  const d = state.diaryData && state.diaryData.date === target ? state.diaryData : null
+  const activeDates = d?.active_dates || state.diaryData?.active_dates || {}
+  const week = buildWeekStrip(target, activeDates)
+
+  const ts = d?.tags_symptoms || { tags: [], energy_score: 4, sleep_score: 4, comfort_score: 5, symptom_note: "" }
+  const vitals = d?.vitals || []
+  const meals = d?.meals || []
+  const meds = d?.medications || []
+  const todos = d?.todos || []
+  const labs = d?.labs || []
+  const reports = d?.reports || []
+  const takenMedCnt = meds.filter((m) => m.taken_on_date).length
+
+  const totalCarbs = Math.round(meals.reduce((s, m) => s + Number(m.est_carbs_g || 0), 0))
+  const totalProtein = Math.round(meals.reduce((s, m) => s + Number(m.est_protein_g || 0), 0))
+  const totalKcal = Math.round(meals.reduce((s, m) => s + Number(m.est_kcal || 0), 0))
+
+  return `
+    <div class="stack">
+      <div class="page-header">
+        <div>
+          <div class="page-kicker">${formatIsoCN(target)}${isToday ? " · 今天" : ""}</div>
+          <h1 class="page-title">每日日记</h1>
+        </div>
+        ${!isToday ? `<button type="button" class="secondary-btn" data-action="diary-set-date" data-date="${today}">回到今天</button>` : `<span class="section-meta">${state.diaryLoading ? "载入中…" : "支持回溯任意一天"}</span>`}
+      </div>
+
+      <div class="segmented">
+        <button type="button" class="seg-btn" data-action="switch-today-mode" data-tab-target="today">今日摘要</button>
+        <button type="button" class="seg-btn active" data-action="switch-today-mode" data-tab-target="diary">每日日记</button>
+      </div>
+
+      <!-- Date Navigator & 7-Day Activity Strip -->
+      <div class="ios-card">
+        <div class="diary-date-nav">
+          <div class="diary-nav-group">
+            <button type="button" class="diary-arrow-btn" data-action="diary-shift" data-delta="-1" aria-label="前一天">‹</button>
+            <input id="diaryDatePicker" type="date" class="diary-date-input" value="${esc(target)}" aria-label="选择日期" />
+            <button type="button" class="diary-arrow-btn" data-action="diary-shift" data-delta="1" aria-label="后一天">›</button>
+          </div>
+          <span class="section-meta tabular">${isToday ? "今日实时" : esc(target)}</span>
+        </div>
+
+        <div class="diary-week-strip">
+          ${week.map((w) => `
+            <button type="button" class="diary-day-pill ${w.isSelected ? "active" : ""} ${w.isToday ? "today" : ""}" data-action="diary-set-date" data-date="${w.iso}">
+              <span class="diary-wk">${w.wk}</span>
+              <span class="diary-dom">${w.dom}</span>
+              <span class="diary-dots">
+                ${w.dots.vitals ? `<i class="d-dot vitals"></i>` : ""}
+                ${w.dots.meals ? `<i class="d-dot meals"></i>` : ""}
+                ${w.dots.meds ? `<i class="d-dot meds"></i>` : ""}
+                ${w.dots.tags ? `<i class="d-dot tags"></i>` : ""}
+                ${w.dots.labs ? `<i class="d-dot labs"></i>` : ""}
+              </span>
+            </button>
+          `).join("")}
+        </div>
+
+        <div class="diary-legend-row">
+          <div class="diary-legend-items">
+            <span><i class="d-dot vitals"></i>测量</span>
+            <span><i class="d-dot meals"></i>三餐</span>
+            <span><i class="d-dot meds"></i>服药</span>
+            <span><i class="d-dot tags"></i>随记</span>
+            <span><i class="d-dot labs"></i>检验</span>
+          </div>
+          <span class="tabular">共 ${vitals.length + meals.length + takenMedCnt + labs.length} 项记录</span>
+        </div>
+      </div>
+
+      ${!d && state.diaryLoading ? `
+        <div class="ios-card" style="text-align:center;padding:34px 16px;color:var(--label-secondary)">正在载入 ${esc(target)} 的健康日记…</div>
+      ` : `
+        <div class="diary-summary-banner">
+          <span class="diary-stat-chip">测量 <b>${vitals.length}</b></span>
+          <span class="diary-stat-chip">三餐 <b>${meals.length}</b></span>
+          <span class="diary-stat-chip">服药 <b>${takenMedCnt}/${meds.length}</b></span>
+          <span class="diary-stat-chip">待办 <b>${todos.filter((t) => t.done).length}/${todos.length}</b></span>
+          ${labs.length ? `<span class="diary-stat-chip" style="color:var(--ios-pink)">体检检验 <b>${labs.length}</b></span>` : ""}
+        </div>
+
+        <div class="desktop-two-col">
+          <div class="stack">
+            <!-- Section 1: Meals -->
+            <div class="ios-card">
+              <div class="section-header" style="padding:0 0 8px">
+                <div>
+                  <h2 class="section-title" style="font-size:17px">🍽 三餐饮食</h2>
+                  ${meals.length ? `<div class="section-meta tabular">${totalCarbs}g 碳水 · ${totalProtein}g 蛋白 · ${totalKcal} kcal</div>` : `<div class="section-meta">记录早/午/晚/加餐与餐后 2h 血糖</div>`}
+                </div>
+                <button type="button" class="section-action" data-action="quick-sub" data-sub="meal" data-date="${esc(target)}">+ 补录餐食</button>
+              </div>
+              <div class="stack-sm">
+                ${meals.length ? meals.map((m) => {
+                  const cls = m.meal_score >= 80 ? "good" : m.meal_score >= 60 ? "mid" : "low"
+                  const tm = String(m.eaten_at || "").replace("T", " ").slice(11, 16)
+                  return `
+                    <div class="diary-meal-row">
+                      <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px">
+                        <div style="min-width:0">
+                          <div style="font-size:12px;color:var(--label-tertiary);font-weight:600">${esc(m.meal_type)}${tm ? ` · ${esc(tm)}` : ""}</div>
+                          <div style="font-size:15px;font-weight:700;margin-top:2px">${esc(m.title)}</div>
+                        </div>
+                        <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                          <div class="score-badge ${cls}" style="padding:4px 7px;min-width:44px">
+                            <div class="score-num" style="font-size:15px">${m.meal_score}</div>
+                          </div>
+                          <button type="button" class="edit-mini-btn" data-action="edit-meal" data-id="${m.id}">编辑</button>
+                        </div>
+                      </div>
+                      <div class="macro-row" style="font-size:12.5px">
+                        <span>碳水 <b>${m.est_carbs_g}g</b></span>
+                        <span>蛋白 <b>${m.est_protein_g}g</b></span>
+                        <span>热量 <b>${Math.round(m.est_kcal)} kcal</b></span>
+                        <span>餐后2h <b>${m.ppg_2h != null ? `${m.ppg_2h} mmol/L` : "未录"}</b></span>
+                      </div>
+                      ${m.ai_summary ? `<div style="font-size:12.5px;color:var(--label-secondary);line-height:1.45">${esc(m.ai_summary)}</div>` : ""}
+                      ${m.photo_file_id ? `<button type="button" class="file-chip" style="align-self:flex-start" data-action="preview-file" data-file-id="${m.photo_file_id}" data-name="${esc(m.title)}" data-mime="image/jpeg">📷 查看照片</button>` : ""}
+                    </div>
+                  `
+                }).join("") : `<div class="diary-empty">当日暂无饮食记录，点右上角「+ 补录餐食」添加</div>`}
+              </div>
+            </div>
+
+            <!-- Section 2: Daily Vitals -->
+            <div class="ios-card">
+              <div class="section-header" style="padding:0 0 8px">
+                <div>
+                  <h2 class="section-title" style="font-size:17px">📏 日常测量</h2>
+                  <div class="section-meta">血压、血糖、体重、心率、步数与睡眠</div>
+                </div>
+                <button type="button" class="section-action" data-action="quick-sub" data-sub="vitals" data-date="${esc(target)}">+ 补录测量</button>
+              </div>
+              <div class="history-list">
+                ${vitals.length ? vitals.map((v) => {
+                  const label = VITAL_LABELS[v.metric_type]?.[0] || v.metric_type
+                  const tm = String(v.recorded_at || "").replace("T", " ").slice(11, 16)
+                  return `
+                    <div class="history-row">
+                      <div class="history-main">
+                        <div class="history-top">
+                          <span class="history-date">${esc(label)}</span>
+                          ${sourceBadge(v.source)}
+                        </div>
+                        <div class="history-sub">${esc(tm || "全天")} · ${esc(v.context || "记录")}${v.note ? ` · ${esc(v.note)}` : ""}</div>
+                      </div>
+                      <div class="history-right">
+                        <div class="history-val">${esc(v.value)}<small>${esc(v.unit)}</small></div>
+                        <button type="button" class="edit-mini-btn" data-action="edit-history-record" data-type="vital" data-id="${v.id}" data-code="">修订</button>
+                      </div>
+                    </div>
+                  `
+                }).join("") : `<div class="diary-empty">当日暂无测量数据，可点右上角「+ 补录测量」或从 Apple Health 同步</div>`}
+              </div>
+            </div>
+          </div>
+
+          <div class="stack">
+            <!-- Section 3: Medications -->
+            <div class="ios-card">
+              <div class="section-header" style="padding:0 0 8px">
+                <div>
+                  <h2 class="section-title" style="font-size:17px">💊 服药记录</h2>
+                  <div class="section-meta">支持回溯补打卡与记录当日体感/副作用</div>
+                </div>
+                <button type="button" class="section-action" data-action="open-new-med">+ 药物</button>
+              </div>
+              <div class="stack-sm">
+                ${meds.length ? meds.map((m) => `
+                  <div style="padding:11px 12px;border-radius:13px;background:var(--bg-secondary);border:0.5px solid var(--separator)">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                      <div style="min-width:0">
+                        <div style="font-size:14.5px;font-weight:700">${esc(m.name)}</div>
+                        <div style="font-size:12px;color:var(--label-secondary);margin-top:2px">${esc(m.dose)} · ${esc(m.schedule_time)}</div>
+                      </div>
+                      <div style="display:flex;gap:6px;flex-shrink:0">
+                        <button type="button" class="edit-mini-btn" style="background:var(--bg-tertiary);color:var(--label-primary)" data-action="edit-med-note" data-id="${m.id}">备注</button>
+                        <button type="button" class="${m.taken_on_date ? "secondary-btn" : "primary-btn"}" style="padding:6px 11px;font-size:12.5px;${m.taken_on_date ? "background:var(--soft-ok-bg);color:var(--soft-ok-fg)" : ""}" data-action="toggle-med-date" data-id="${m.id}" data-date="${esc(target)}">
+                          ${m.taken_on_date ? "✓ 已服" : "打卡"}
+                        </button>
+                      </div>
+                    </div>
+                    ${m.side_effect_note ? `<div style="font-size:12px;color:var(--label-secondary);margin-top:6px;padding-top:6px;border-top:0.5px solid var(--separator)">备注：${esc(m.side_effect_note)}</div>` : ""}
+                  </div>
+                `).join("") : `<div class="diary-empty">暂未添加常用药物，点右上角「+ 药物」配置</div>`}
+              </div>
+            </div>
+
+            <!-- Section 4: Journal Note, Tags & Mood -->
+            <div class="ios-card">
+              <div class="section-header" style="padding:0 0 8px">
+                <div>
+                  <h2 class="section-title" style="font-size:17px">📝 当日随记与体感</h2>
+                  <div class="section-meta">标签会用于次日指标变化归因</div>
+                </div>
+                <button type="button" class="section-action" data-action="quick-sub" data-sub="mood" data-date="${esc(target)}">调评分</button>
+              </div>
+              <div class="tags-wrap">
+                ${DEFAULT_TAGS.map((tag) => {
+                  const on = (ts.tags || []).includes(tag)
+                  return `<button type="button" class="tag-pill ${on ? "active" : ""}" style="padding:6px 11px;font-size:13px" data-action="diary-toggle-tag" data-tag="${esc(tag)}" data-date="${esc(target)}">${on ? "✓ " : "+ "}${esc(tag)}</button>`
+                }).join("")}
+              </div>
+              <div class="diary-scores-row">
+                <div class="diary-score-box">
+                  <div class="diary-score-label">精力</div>
+                  <div class="diary-score-val">${ts.energy_score}/5</div>
+                </div>
+                <div class="diary-score-box">
+                  <div class="diary-score-label">睡眠</div>
+                  <div class="diary-score-val">${ts.sleep_score}/5</div>
+                </div>
+                <div class="diary-score-box">
+                  <div class="diary-score-label">舒适度</div>
+                  <div class="diary-score-val">${ts.comfort_score}/5</div>
+                </div>
+              </div>
+              <form id="diaryNoteForm" class="stack-sm">
+                <input type="hidden" name="log_date" value="${esc(target)}" />
+                <textarea name="symptom_note" class="diary-note-input" placeholder="记下今天的身体感受、作息变化、饮食体会或服药反应…">${esc(ts.symptom_note || "")}</textarea>
+                <button type="submit" class="secondary-btn" style="align-self:flex-end;background:var(--soft-blue-bg);color:var(--ios-blue);font-weight:700">保存当日随记</button>
+              </form>
+            </div>
+
+            <!-- Section 5: Daily Todos -->
+            <div class="ios-card">
+              <div class="section-header" style="padding:0 0 8px">
+                <h2 class="section-title" style="font-size:17px">☑ 当日待办</h2>
+                <span class="section-meta tabular">${todos.filter((t) => t.done).length}/${todos.length} 已完成</span>
+              </div>
+              <div class="stack-sm">
+                ${todos.length ? todos.map((t) => `
+                  <div style="display:flex;align-items:center;gap:8px;padding:9px 10px;border-radius:12px;background:var(--bg-secondary)">
+                    <button type="button" style="display:flex;align-items:center;gap:10px;flex:1;min-width:0;text-align:left" data-action="diary-toggle-todo" data-id="${t.id}" data-done="${t.done ? "1" : "0"}">
+                      <span class="check-circle ${t.done ? "done" : ""}" style="width:22px;height:22px">
+                        ${t.done ? `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>` : ""}
+                      </span>
+                      <div class="row-body">
+                        <div class="row-title ${t.done ? "done" : ""}" style="font-size:14px">${esc(t.title)}</div>
+                        ${t.subtitle ? `<div class="row-sub" style="font-size:12px">${esc(t.subtitle)}</div>` : ""}
+                      </div>
+                    </button>
+                    <button type="button" class="diary-del-btn" data-action="delete-todo" data-id="${t.id}" aria-label="删除待办">×</button>
+                  </div>
+                `).join("") : `<div class="diary-empty">当日无待办事项</div>`}
+              </div>
+              <form id="diaryAddTodoForm" class="diary-inline-add">
+                <input type="hidden" name="log_date" value="${esc(target)}" />
+                <input name="title" type="text" placeholder="添加 ${esc(target)} 的待办…" required />
+                <button type="submit" class="primary-btn" style="padding:8px 14px;font-size:13.5px">添加</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        ${(labs.length || reports.length) ? `
+          <div class="ios-card">
+            <div class="section-header" style="padding:0 0 8px">
+              <div>
+                <h2 class="section-title" style="font-size:17px">🩺 当日体检与化验记录 (${labs.length} 项)</h2>
+                <div class="section-meta">${esc(target)} 的门诊/体检检验结果，支持直接修订</div>
+              </div>
+            </div>
+            ${reports.length ? `
+              <div class="file-chip-list" style="margin:0 0 10px">
+                ${reports.flatMap((r) => (r.files || []).map((f) => `
+                  <button type="button" class="file-chip" data-action="preview-file" data-file-id="${f.id}" data-name="${esc(f.orig_name)}" data-mime="${esc(f.mime_type)}">
+                    <span>📄 ${esc(f.orig_name)}</span>
+                  </button>
+                `)).join("")}
+              </div>
+            ` : ""}
+            <div class="history-list">
+              ${labs.map((l) => `
+                <div class="history-row">
+                  <div class="history-main">
+                    <div class="history-top">
+                      <span class="history-date">${esc(l.indicator_cn)}</span>
+                      <span class="source-chip">${esc(l.indicator_code)}</span>
+                      ${l.abnormal_flag && l.abnormal_flag !== "正常" ? `<span class="status-pill ${l.abnormal_flag.includes("高") || l.abnormal_flag.includes("异常") ? "warn" : "ok"}" style="padding:1px 6px;font-size:10.5px">${esc(l.abnormal_flag)}</span>` : ""}
+                    </div>
+                    <div class="history-sub">${esc(l.institution || "")}${l.notes ? ` · ${esc(l.notes)}` : ""}</div>
+                  </div>
+                  <div class="history-right">
+                    <div class="history-val">${esc(l.value_num != null ? l.value_num : l.value_text)}<small>${esc(l.unit)}</small></div>
+                    <button type="button" class="edit-mini-btn" data-action="edit-history-record" data-type="lab" data-id="${l.id}" data-code="${esc(l.indicator_code)}">修订</button>
+                  </div>
+                </div>
+              `).join("")}
+            </div>
+          </div>
+        ` : ""}
+      `}
     </div>
   `
 }
@@ -1001,9 +1409,12 @@ function renderTrendsView(snap) {
                   <div style="font-size:12px;color:var(--label-tertiary)">${esc(m.eaten_at)} · ${esc(m.meal_type)}</div>
                   <div style="font-size:15.5px;font-weight:700;margin-top:2px">${esc(m.title)}</div>
                 </div>
-                <div class="score-badge ${cls}">
-                  <div class="score-num">${m.meal_score}</div>
-                  <div class="score-lbl">单餐分</div>
+                <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
+                  <button type="button" class="edit-mini-btn" data-action="edit-meal" data-id="${m.id}">编辑</button>
+                  <div class="score-badge ${cls}">
+                    <div class="score-num">${m.meal_score}</div>
+                    <div class="score-lbl">单餐分</div>
+                  </div>
                 </div>
               </div>
               <div class="macro-row">
@@ -1442,10 +1853,16 @@ function closeSheet() {
   if (overlay) overlay.hidden = true
 }
 
-function openQuickLog(sub = "menu") {
+function openQuickLog(sub = "menu", targetDate = "") {
   const snap = state.snapshot
   const lv = snap?.latest_vitals || {}
-  const tags = snap?.today_tags || { energy_score: 4, sleep_score: 4, comfort_score: 5, symptom_note: "" }
+  if (targetDate) state.quickLogDate = targetDate
+  const effectiveDate = state.quickLogDate || (state.activeTab === "diary" ? state.diaryDate : todayIso())
+  const nowTime = `${String(new Date().getHours()).padStart(2, "0")}:${String(new Date().getMinutes()).padStart(2, "0")}`
+  const isTodayTarget = effectiveDate === todayIso()
+  const tags = (state.activeTab === "diary" && state.diaryData?.date === effectiveDate
+    ? state.diaryData.tags_symptoms
+    : snap?.today_tags) || { energy_score: 4, sleep_score: 4, comfort_score: 5, symptom_note: "" }
 
   if (sub === "menu") {
     openSheet(`
@@ -1495,6 +1912,10 @@ function openQuickLog(sub = "menu") {
         <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
       </div>
       <form id="vitalsForm" class="stack-sm">
+        <div class="field">
+          <label>测量日期与时间</label>
+          <input name="recorded_at" type="datetime-local" value="${esc(`${effectiveDate}T${nowTime}`)}" required />
+        </div>
         <div class="form-grid-2">
           <div class="field">
             <label>血糖 (mmol/L)</label>
@@ -1535,6 +1956,10 @@ function openQuickLog(sub = "menu") {
       </div>
       <form id="mealForm" class="stack-sm">
         <div class="field">
+          <label>就餐日期与时间</label>
+          <input name="eaten_at" type="datetime-local" value="${esc(`${effectiveDate}T${nowTime}`)}" required />
+        </div>
+        <div class="field">
           <label>拍餐食照片 / 从相册选择（可选）</label>
           <input id="mealPhotoInput" type="file" accept="image/*" capture="environment" />
         </div>
@@ -1562,7 +1987,7 @@ function openQuickLog(sub = "menu") {
         </div>
         <input id="mealSummary" name="ai_summary" type="hidden" value="" />
         <label style="display:flex;align-items:center;gap:8px;font-size:13.5px;color:var(--label-secondary)">
-          <input name="enable_reminder" type="checkbox" checked style="width:18px;height:18px;accent-color:var(--ios-green)" />
+          <input name="enable_reminder" type="checkbox" ${isTodayTarget ? "checked" : ""} style="width:18px;height:18px;accent-color:var(--ios-green)" />
           <span>保存后开启「餐后 2 小时测血糖」倒计时提醒</span>
         </label>
         <button type="submit" class="primary-btn full green">生成单餐卡片</button>
@@ -1619,7 +2044,9 @@ function openQuickLog(sub = "menu") {
   }
 
   if (sub === "mood") {
-    const meds = snap?.medications || []
+    const meds = (state.activeTab === "diary" && state.diaryData?.date === effectiveDate
+      ? state.diaryData.medications
+      : snap?.medications) || []
     openSheet(`
       <div class="sheet-header">
         <button type="button" class="section-action" data-action="quick-sub" data-sub="menu">‹ 返回</button>
@@ -1629,16 +2056,20 @@ function openQuickLog(sub = "menu") {
       <div class="stack-sm">
         ${meds.length ? `
           <div class="stack-sm">
-            <div style="font-size:13px;font-weight:700;color:var(--label-secondary)">今日用药一键打卡</div>
-            ${meds.map((m) => `
-              <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:12px;background:var(--bg-secondary)">
-                <div><div style="font-size:14px;font-weight:700">${esc(m.name)}</div><div style="font-size:12px;color:var(--label-secondary)">余量 ${m.remaining_units} 天</div></div>
-                <button type="button" class="${m.taken_today ? "secondary-btn" : "primary-btn"}" style="padding:6px 12px;font-size:13px" data-action="toggle-med" data-id="${m.id}">${m.taken_today ? "✓ 已服" : "打卡"}</button>
-              </div>
-            `).join("")}
+            <div style="font-size:13px;font-weight:700;color:var(--label-secondary)">${esc(effectiveDate)} 用药一键打卡</div>
+            ${meds.map((m) => {
+              const taken = m.taken_on_date !== undefined ? m.taken_on_date : m.taken_today
+              return `
+                <div style="display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-radius:12px;background:var(--bg-secondary)">
+                  <div><div style="font-size:14px;font-weight:700">${esc(m.name)}</div><div style="font-size:12px;color:var(--label-secondary)">余量 ${m.remaining_units} 天</div></div>
+                  <button type="button" class="${taken ? "secondary-btn" : "primary-btn"}" style="padding:6px 12px;font-size:13px" data-action="toggle-med-date" data-id="${m.id}" data-date="${esc(effectiveDate)}">${taken ? "✓ 已服" : "打卡"}</button>
+                </div>
+              `
+            }).join("")}
           </div>
         ` : ""}
         <form id="moodForm" class="stack-sm" style="margin-top:6px">
+          <input type="hidden" name="log_date" value="${esc(effectiveDate)}" />
           <div>
             <div style="display:flex;justify-content:space-between;font-size:14px;font-weight:600;margin-bottom:4px"><span>今日精力</span><span id="lblEnergy" class="tabular">${tags.energy_score} / 5</span></div>
             <input name="energy_score" type="range" min="1" max="5" value="${tags.energy_score}" style="width:100%;accent-color:var(--ios-blue)" />
@@ -1798,11 +2229,77 @@ function openWebhookGuide() {
   `)
 }
 
+function openEditMealSheet(mealId) {
+  const m = (state.diaryData?.meals || []).find((x) => Number(x.id) === Number(mealId))
+    || (state.snapshot?.meals || []).find((x) => Number(x.id) === Number(mealId))
+  if (!m) return showToast("未找到该餐食记录")
+  const eatenLocal = String(m.eaten_at || "").replace(" ", "T").slice(0, 16)
+  openSheet(`
+    <div class="sheet-header">
+      <h2 class="sheet-title">编辑饮食记录</h2>
+      <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
+    </div>
+    <form id="editMealForm" class="stack-sm">
+      <input type="hidden" name="meal_id" value="${m.id}" />
+      <div class="form-grid-2">
+        <div class="field">
+          <label>餐次</label>
+          <select name="meal_type">
+            ${["早餐", "午餐", "晚餐", "加餐"].map((t) => `<option ${m.meal_type === t ? "selected" : ""}>${t}</option>`).join("")}
+          </select>
+        </div>
+        <div class="field">
+          <label>就餐时间</label>
+          <input name="eaten_at" type="datetime-local" value="${esc(eatenLocal)}" required />
+        </div>
+      </div>
+      <div class="field"><label>餐食内容</label><input name="title" type="text" value="${esc(m.title)}" required /></div>
+      <div class="form-grid-3">
+        <div class="field"><label>碳水 (g)</label><input name="est_carbs_g" type="number" step="0.5" value="${m.est_carbs_g ?? 0}" /></div>
+        <div class="field"><label>蛋白 (g)</label><input name="est_protein_g" type="number" step="0.5" value="${m.est_protein_g ?? 0}" /></div>
+        <div class="field"><label>热量 (kcal)</label><input name="est_kcal" type="number" value="${Math.round(m.est_kcal || 0)}" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>脂肪 (g)</label><input name="est_fat_g" type="number" step="0.5" value="${m.est_fat_g ?? 0}" /></div>
+        <div class="field"><label>餐后 2h 血糖 (mmol/L)</label><input name="ppg_2h" type="number" step="0.1" value="${m.ppg_2h ?? ""}" placeholder="可留空" /></div>
+      </div>
+      <div class="field"><label>备注 / 点评</label><input name="ai_summary" type="text" value="${esc(m.ai_summary || "")}" placeholder="可选备注" /></div>
+      <div class="form-grid-2" style="margin-top:6px">
+        <button type="button" class="danger-btn" data-action="delete-meal" data-id="${m.id}">删除此餐</button>
+        <button type="submit" class="primary-btn green">保存修改</button>
+      </div>
+    </form>
+  `)
+}
+
+function openMedNoteSheet(medId) {
+  const m = (state.diaryData?.medications || []).find((x) => Number(x.id) === Number(medId))
+  if (!m) return showToast("未找到该药物")
+  openSheet(`
+    <div class="sheet-header">
+      <h2 class="sheet-title">服药备注 · ${esc(m.name)}</h2>
+      <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
+    </div>
+    <form id="medNoteForm" class="stack-sm">
+      <input type="hidden" name="med_id" value="${m.id}" />
+      <input type="hidden" name="log_date" value="${esc(state.diaryDate)}" />
+      <div style="font-size:13px;color:var(--label-secondary)">日期：<strong>${esc(state.diaryDate)}</strong> · 剂量：${esc(m.dose)}</div>
+      <div class="field">
+        <label>服药体感 / 副作用 / 实际服用时间备注</label>
+        <textarea name="side_effect_note" rows="3" placeholder="如：饭后 20:30 服用，无肌肉酸痛或胃部不适">${esc(m.side_effect_note || "")}</textarea>
+      </div>
+      <p style="margin:0;font-size:12px;color:var(--label-tertiary)">若当日尚未打卡，保存备注时会自动标记为已服并扣减 1 天余量。</p>
+      <button type="submit" class="primary-btn full">保存服药备注</button>
+    </form>
+  `)
+}
+
 function openEditRecordSheet(recordType, recordId, indicatorCode) {
   const snap = state.snapshot
   if (!snap) return
   if (recordType === "vital") {
     const v = (snap.vitals_list || []).find((x) => Number(x.id) === Number(recordId))
+      || (state.diaryData?.vitals || []).find((x) => Number(x.id) === Number(recordId))
     if (!v) return showToast("未找到该条体征记录")
     const label = VITAL_LABELS[v.metric_type]?.[0] || v.metric_type
     openSheet(`
@@ -1830,11 +2327,31 @@ function openEditRecordSheet(recordType, recordId, indicatorCode) {
   }
 
   const cat = (snap.indicator_catalog || []).find((c) => c.code === indicatorCode)
-  const rec = (cat?.all_records || cat?.series || []).find((r) => r.record_type === "lab" && Number(r.id) === Number(recordId))
+  let rec = (cat?.all_records || cat?.series || []).find((r) => r.record_type === "lab" && Number(r.id) === Number(recordId))
+  let recName = cat?.name || ""
+  let recUnit = cat?.unit || ""
+  if (!rec) {
+    const dLab = (state.diaryData?.labs || []).find((r) => Number(r.id) === Number(recordId))
+    if (dLab) {
+      rec = {
+        id: dLab.id,
+        date: dLab.checkup_date,
+        institution: dLab.institution,
+        value: dLab.value_num,
+        value_text: dLab.value_text,
+        unit: dLab.unit,
+        ref_range: dLab.ref_range,
+        flag: dLab.abnormal_flag,
+        notes: dLab.notes,
+      }
+      recName = dLab.indicator_cn
+      recUnit = dLab.unit || ""
+    }
+  }
   if (!rec) return showToast("未找到该条检验记录")
   openSheet(`
     <div class="sheet-header">
-      <h2 class="sheet-title">修订历史 · ${esc(cat.name)}</h2>
+      <h2 class="sheet-title">修订历史 · ${esc(recName)}</h2>
       <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
     </div>
     <form id="editRecordForm" class="stack-sm">
@@ -1846,7 +2363,7 @@ function openEditRecordSheet(recordType, recordId, indicatorCode) {
       </div>
       <div class="form-grid-3">
         <div class="field"><label>数值</label><input name="value_num" type="number" step="0.01" value="${rec.value ?? ""}" /></div>
-        <div class="field"><label>单位</label><input name="unit" type="text" value="${esc(rec.unit || cat.unit || "")}" /></div>
+        <div class="field"><label>单位</label><input name="unit" type="text" value="${esc(rec.unit || recUnit)}" /></div>
         <div class="field"><label>状态标记</label><input name="abnormal_flag" type="text" value="${esc(rec.flag || "正常")}" /></div>
       </div>
       <div class="form-grid-2">
@@ -2031,6 +2548,9 @@ document.addEventListener("click", async (e) => {
   const tabBtn = e.target.closest("[data-tab]")
   if (tabBtn) {
     state.activeTab = tabBtn.dataset.tab
+    if (state.activeTab === "diary") {
+      loadDiary(state.diaryDate, true)
+    }
     render()
     window.scrollTo({ top: 0, behavior: "instant" })
     return
@@ -2043,10 +2563,78 @@ document.addEventListener("click", async (e) => {
   try {
     if (act === "refresh-sync") {
       await loadBootstrap(false)
+    } else if (act === "switch-today-mode") {
+      state.activeTab = el.dataset.tabTarget
+      if (state.activeTab === "diary") loadDiary(state.diaryDate, true)
+      render()
+    } else if (act === "open-diary-date") {
+      state.activeTab = "diary"
+      state.diaryDate = el.dataset.date || todayIso()
+      loadDiary(state.diaryDate, true)
+      render()
+      window.scrollTo({ top: 0, behavior: "instant" })
+    } else if (act === "diary-set-date") {
+      const next = el.dataset.date || todayIso()
+      await loadDiary(next, false)
+    } else if (act === "diary-shift") {
+      const next = shiftIsoDate(state.diaryDate, Number(el.dataset.delta || 0))
+      await loadDiary(next, false)
+    } else if (act === "diary-toggle-tag") {
+      const tag = el.dataset.tag
+      const dt = el.dataset.date || state.diaryDate
+      const cur = state.diaryData?.tags_symptoms?.tags || []
+      const next = cur.includes(tag) ? cur.filter((t) => t !== tag) : [...cur, tag]
+      if (state.diaryData?.tags_symptoms) state.diaryData.tags_symptoms.tags = next
+      if (dt === todayIso() && state.snapshot?.today_tags) state.snapshot.today_tags.tags = next
+      render()
+      await apiFetch("/tags", { method: "POST", body: { log_date: dt, tags: next } })
+      await loadDiary(dt, true)
+      showToast(`已更新 ${dt} 标签：${tag}`)
+    } else if (act === "diary-toggle-todo") {
+      const id = Number(el.dataset.id)
+      const nextDone = el.dataset.done !== "1"
+      const row = (state.diaryData?.todos || []).find((t) => t.id === id)
+      if (row) row.done = nextDone ? 1 : 0
+      if (state.diaryDate === todayIso()) {
+        const snapRow = (state.snapshot?.todos || []).find((t) => t.id === id)
+        if (snapRow) snapRow.done = nextDone ? 1 : 0
+      }
+      render()
+      await apiFetch(`/todos/${id}`, { method: "PATCH", body: { done: nextDone } })
+    } else if (act === "delete-todo") {
+      const id = Number(el.dataset.id)
+      await apiFetch(`/todos/${id}`, { method: "DELETE" })
+      await loadDiary(state.diaryDate, true)
+      if (state.diaryDate === todayIso()) await loadBootstrap(true)
+      showToast("已删除该待办")
+    } else if (act === "toggle-med-date") {
+      const id = Number(el.dataset.id)
+      const dt = el.dataset.date || state.diaryDate
+      const res = await apiFetch(`/meds/${id}/toggle`, { method: "POST", body: { log_date: dt } })
+      await loadDiary(dt, true)
+      if (dt === todayIso()) {
+        const m = state.snapshot?.medications?.find((x) => x.id === id)
+        if (m) {
+          m.taken_today = res.taken_on_date
+          m.remaining_units = res.remaining_units
+          m.low_stock = m.remaining_units <= m.warn_days
+        }
+      }
+      showToast(res.taken_on_date ? `已补录 ${dt} 服药打卡` : `已取消 ${dt} 服药打卡`)
+    } else if (act === "edit-med-note") {
+      openMedNoteSheet(el.dataset.id)
+    } else if (act === "edit-meal") {
+      openEditMealSheet(el.dataset.id)
+    } else if (act === "delete-meal") {
+      if (!confirm("确定要删除这条饮食记录吗？")) return
+      await apiFetch(`/meals/${el.dataset.id}`, { method: "DELETE" })
+      closeSheet()
+      await loadBootstrap(true)
+      showToast("饮食记录已删除")
     } else if (act === "open-quick") {
-      openQuickLog("menu")
+      openQuickLog("menu", state.activeTab === "diary" ? state.diaryDate : todayIso())
     } else if (act === "quick-sub") {
-      openQuickLog(el.dataset.sub)
+      openQuickLog(el.dataset.sub, el.dataset.date || "")
     } else if (act === "close-sheet") {
       closeSheet()
     } else if (act === "close-viewer") {
@@ -2312,6 +2900,8 @@ document.addEventListener("change", (e) => {
   if (e.target.id === "indicatorPicker" && e.target.value) {
     state.labChartKey = e.target.value
     render()
+  } else if (e.target.id === "diaryDatePicker" && e.target.value) {
+    loadDiary(e.target.value, false)
   }
 })
 
@@ -2356,12 +2946,13 @@ document.addEventListener("submit", async (e) => {
       await loadBootstrap(false)
     } else if (form.id === "vitalsForm") {
       const items = []
-      const nowIso = new Date().toISOString().slice(0, 19)
+      const rawAt = String(fd.get("recorded_at") || "").trim().replace(" ", "T")
+      const recIso = rawAt ? (rawAt.length === 16 ? `${rawAt}:00` : rawAt.slice(0, 19)) : new Date().toISOString().slice(0, 19)
       const note = String(fd.get("note") || "")
       const add = (key, mtype, unit, ctx) => {
         const raw = fd.get(key)
         if (raw !== null && String(raw).trim() !== "") {
-          items.push({ metric_type: mtype, value: Number(raw), unit, context: ctx, recorded_at: nowIso, note })
+          items.push({ metric_type: mtype, value: Number(raw), unit, context: ctx, recorded_at: recIso, note })
         }
       }
       const gctx = String(fd.get("gctx") || "fpg")
@@ -2383,11 +2974,13 @@ document.addEventListener("submit", async (e) => {
       if (photoInput?.files?.[0] && !imgObj) {
         imgObj = await readFileAsBase64(photoInput.files[0], 1024)
       }
+      const eatenAt = String(fd.get("eaten_at") || "").trim().replace(" ", "T").slice(0, 16)
       await apiFetch("/meals", {
         method: "POST",
         body: {
           title: String(fd.get("title") || "").trim(),
           meal_type: String(fd.get("meal_type") || "正餐"),
+          eaten_at: eatenAt || undefined,
           est_carbs_g: Number(fd.get("est_carbs_g") || 40),
           est_protein_g: Number(fd.get("est_protein_g") || 20),
           est_kcal: Number(fd.get("est_kcal") || 420),
@@ -2400,8 +2993,12 @@ document.addEventListener("submit", async (e) => {
       })
       state.mealPhoto = null
       closeSheet()
-      state.activeTab = "trends"
-      state.trendsMode = "daily"
+      if (state.activeTab !== "diary") {
+        state.activeTab = "trends"
+        state.trendsMode = "daily"
+      } else if (eatenAt) {
+        state.diaryDate = eatenAt.slice(0, 10)
+      }
       await loadBootstrap(true)
       showToast("单餐卡片已保存")
     } else if (form.id === "ocrCommitForm") {
@@ -2439,9 +3036,11 @@ document.addEventListener("submit", async (e) => {
       await loadBootstrap(true)
       showToast(`已成功入库 ${items.length} 项体检指标`)
     } else if (form.id === "moodForm") {
+      const targetDate = String(fd.get("log_date") || (state.activeTab === "diary" ? state.diaryDate : todayIso()))
       await apiFetch("/tags", {
         method: "POST",
         body: {
+          log_date: targetDate,
           energy_score: Number(fd.get("energy_score")),
           sleep_score: Number(fd.get("sleep_score")),
           comfort_score: Number(fd.get("comfort_score")),
@@ -2450,7 +3049,57 @@ document.addEventListener("submit", async (e) => {
       })
       closeSheet()
       await loadBootstrap(true)
-      showToast("今日主观状态已保存")
+      showToast(`已保存 ${targetDate} 主观状态`)
+    } else if (form.id === "diaryNoteForm") {
+      const targetDate = String(fd.get("log_date") || state.diaryDate)
+      await apiFetch("/tags", {
+        method: "POST",
+        body: { log_date: targetDate, symptom_note: String(fd.get("symptom_note") || "").trim() },
+      })
+      await loadDiary(targetDate, true)
+      if (targetDate === todayIso() && state.snapshot?.today_tags) {
+        state.snapshot.today_tags.symptom_note = String(fd.get("symptom_note") || "").trim()
+      }
+      showToast("当日随记已保存")
+    } else if (form.id === "diaryAddTodoForm") {
+      const targetDate = String(fd.get("log_date") || state.diaryDate)
+      const title = String(fd.get("title") || "").trim()
+      if (!title) return
+      await apiFetch("/todos", { method: "POST", body: { log_date: targetDate, title } })
+      await loadDiary(targetDate, true)
+      if (targetDate === todayIso()) await loadBootstrap(true)
+      showToast("已添加待办")
+    } else if (form.id === "editMealForm") {
+      const mid = String(fd.get("meal_id"))
+      const ppgRaw = fd.get("ppg_2h")
+      await apiFetch(`/meals/${mid}`, {
+        method: "PATCH",
+        body: {
+          meal_type: String(fd.get("meal_type") || "正餐"),
+          eaten_at: String(fd.get("eaten_at") || "").trim().replace(" ", "T").slice(0, 16),
+          title: String(fd.get("title") || "").trim(),
+          est_carbs_g: Number(fd.get("est_carbs_g") || 0),
+          est_protein_g: Number(fd.get("est_protein_g") || 0),
+          est_fat_g: Number(fd.get("est_fat_g") || 0),
+          est_kcal: Number(fd.get("est_kcal") || 0),
+          ppg_2h: ppgRaw !== null && String(ppgRaw).trim() !== "" ? Number(ppgRaw) : null,
+          ai_summary: String(fd.get("ai_summary") || "").trim(),
+        },
+      })
+      closeSheet()
+      await loadBootstrap(true)
+      showToast("饮食记录已更新")
+    } else if (form.id === "medNoteForm") {
+      const medId = String(fd.get("med_id"))
+      const targetDate = String(fd.get("log_date") || state.diaryDate)
+      await apiFetch(`/meds/${medId}/log`, {
+        method: "PATCH",
+        body: { log_date: targetDate, side_effect_note: String(fd.get("side_effect_note") || "").trim() },
+      })
+      closeSheet()
+      await loadDiary(targetDate, true)
+      if (targetDate === todayIso()) await loadBootstrap(true)
+      showToast("服药备注已保存")
     } else if (form.id === "aiChatForm") {
       const input = document.getElementById("aiChatInput")
       const q = input?.value || ""

@@ -197,6 +197,76 @@ class HealthApiTest(unittest.TestCase):
     st_del, _, _ = self.request("DELETE", f"/health/v1/labs/{added['id']}", headers=hdr)
     self.assertEqual(st_del, 200)
 
+  def test_diary_aggregation_and_crud(self):
+    hdr = {"Authorization": "dev-admin"}
+    hdr2 = {"Authorization": "dev-token-user2"}
+    target = "2026-12-18"
+
+    # Add vital, meal, tag/note, todo, and med log on target date
+    st, _, _ = self.request("POST", "/health/v1/vitals", body={"metric_type": "sbp", "value": 116, "unit": "mmHg", "recorded_at": f"{target}T07:40:00", "context": "晨起静息"}, headers=hdr)
+    self.assertEqual(st, 200)
+
+    st, meal_res, _ = self.request("POST", "/health/v1/meals", body={"title": "全麦吐司 + 煎蛋", "meal_type": "早餐", "eaten_at": f"{target}T08:00", "est_carbs_g": 28, "est_protein_g": 16, "est_kcal": 320, "enable_reminder": False}, headers=hdr)
+    self.assertEqual(st, 200)
+    meal_id = meal_res["id"]
+
+    st, _, _ = self.request("POST", "/health/v1/tags", body={"log_date": target, "tags": ["游泳", "控碳饮食"], "energy_score": 5, "sleep_score": 4, "comfort_score": 5, "symptom_note": "状态很好，无不适"}, headers=hdr)
+    self.assertEqual(st, 200)
+
+    st, todo_res, _ = self.request("POST", "/health/v1/todos", body={"log_date": target, "title": "晚餐后散步20分钟"}, headers=hdr)
+    self.assertEqual(st, 200)
+    todo_id = todo_res["id"]
+
+    st, med_res, _ = self.request("POST", "/health/v1/meds", body={"name": "维生素D3", "dose": "1000IU", "schedule_time": "早餐后", "remaining_units": 30, "total_units": 30}, headers=hdr)
+    self.assertEqual(st, 200)
+    med_id = med_res["id"]
+
+    st, tog_res, _ = self.request("POST", f"/health/v1/meds/{med_id}/toggle", body={"log_date": target, "side_effect_note": "餐后服用"}, headers=hdr)
+    self.assertEqual(st, 200)
+    self.assertTrue(tog_res["taken_on_date"])
+    self.assertEqual(tog_res["remaining_units"], 29)
+
+    # Query diary for target date
+    st, d, _ = self.request("GET", f"/health/v1/diary?date={target}", headers=hdr)
+    self.assertEqual(st, 200)
+    self.assertEqual(d["date"], target)
+    self.assertEqual(d["tags_symptoms"]["symptom_note"], "状态很好，无不适")
+    self.assertEqual(len(d["vitals"]), 1)
+    self.assertEqual(len(d["meals"]), 1)
+    self.assertEqual(len(d["todos"]), 1)
+    self.assertTrue(any(m["id"] == med_id and m["taken_on_date"] and m["side_effect_note"] == "餐后服用" for m in d["medications"]))
+    self.assertIn(target, d["active_dates"])
+
+    # Update meal + add ppg_2h (should sync ppg_2h into vitals_daily too)
+    st, m_up, _ = self.request("PATCH", f"/health/v1/meals/{meal_id}", body={"title": "全麦吐司 + 双煎蛋 + 黑咖啡", "ppg_2h": 6.6}, headers=hdr)
+    self.assertEqual(st, 200)
+    self.assertGreaterEqual(m_up["meal_score"], 90)
+
+    # Update med side_effect_note without double-decrementing remaining_units
+    st, _, _ = self.request("PATCH", f"/health/v1/meds/{med_id}/log", body={"log_date": target, "side_effect_note": "无胃部不适"}, headers=hdr)
+    self.assertEqual(st, 200)
+    _, d2, _ = self.request("GET", f"/health/v1/diary?date={target}", headers=hdr)
+    med2 = next(m for m in d2["medications"] if m["id"] == med_id)
+    self.assertEqual(med2["remaining_units"], 29)
+    self.assertEqual(med2["side_effect_note"], "无胃部不适")
+    self.assertEqual(d2["meals"][0]["title"], "全麦吐司 + 双煎蛋 + 黑咖啡")
+    self.assertTrue(any(v["metric_type"] == "ppg_2h" and v["value"] == 6.6 for v in d2["vitals"]))
+
+    # Isolation: Member 2 cannot see or delete Admin's diary entries
+    _, d_u2, _ = self.request("GET", f"/health/v1/diary?date={target}", headers=hdr2)
+    self.assertEqual(len(d_u2["meals"]), 0)
+    self.assertEqual(len(d_u2["vitals"]), 0)
+    st_f1, _, _ = self.request("DELETE", f"/health/v1/meals/{meal_id}", headers=hdr2)
+    self.assertEqual(st_f1, 404)
+    st_f2, _, _ = self.request("DELETE", f"/health/v1/todos/{todo_id}", headers=hdr2)
+    self.assertEqual(st_f2, 404)
+
+    # Delete meal & todo cleanly
+    st, _, _ = self.request("DELETE", f"/health/v1/meals/{meal_id}", headers=hdr)
+    self.assertEqual(st, 200)
+    st, _, _ = self.request("DELETE", f"/health/v1/todos/{todo_id}", headers=hdr)
+    self.assertEqual(st, 200)
+
 
 if __name__ == "__main__":
   unittest.main()

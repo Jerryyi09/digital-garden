@@ -529,6 +529,171 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
   }
 
 
+def _calc_meal_score(carbs: float, ppg: float | None) -> int:
+  if ppg is not None:
+    return max(35, min(98, round(105 - max(0, ppg - 6.0) * 14)))
+  return max(45, min(96, round(92 - max(0, carbs - 40) * 0.6)))
+
+
+def _valid_iso_date(raw: str | None) -> str:
+  s = str(raw or "").strip()[:10]
+  if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+    try:
+      date.fromisoformat(s)
+      return s
+    except ValueError:
+      pass
+  return date.today().isoformat()
+
+
+def build_diary(db, user_id: int, target_date: str) -> dict:
+  d = _valid_iso_date(target_date)
+  like_d = f"{d}%"
+
+  tag_row = db.execute(
+      "SELECT * FROM daily_tags_symptoms WHERE user_id=? AND log_date=?",
+      (user_id, d),
+  ).fetchone()
+  tags_symptoms = {
+      "log_date": d,
+      "tags": safe_json_loads(tag_row["tags_json"], []) if tag_row else [],
+      "energy_score": tag_row["energy_score"] if tag_row else 4,
+      "sleep_score": tag_row["sleep_score"] if tag_row else 4,
+      "comfort_score": tag_row["comfort_score"] if tag_row else 5,
+      "symptom_note": tag_row["symptom_note"] if tag_row else "",
+      "exists": bool(tag_row),
+  }
+
+  vitals = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM vitals_daily WHERE user_id=? AND substr(recorded_at,1,10)=? ORDER BY recorded_at ASC, id ASC",
+          (user_id, d),
+      ).fetchall()
+  ]
+  meals = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM meals_logs WHERE user_id=? AND substr(eaten_at,1,10)=? ORDER BY eaten_at ASC, id ASC",
+          (user_id, d),
+      ).fetchall()
+  ]
+  todos = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM todos WHERE user_id=? AND log_date=? ORDER BY id ASC",
+          (user_id, d),
+      ).fetchall()
+  ]
+  labs = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM lab_results WHERE user_id=? AND checkup_date LIKE ? ORDER BY category ASC, id ASC",
+          (user_id, like_d),
+      ).fetchall()
+  ]
+  interventions = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM interventions WHERE user_id=? AND event_date=? ORDER BY id ASC",
+          (user_id, d),
+      ).fetchall()
+  ]
+  reports = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM report_archive WHERE user_id=? AND checkup_date LIKE ? ORDER BY id ASC",
+          (user_id, like_d),
+      ).fetchall()
+  ]
+  if reports:
+    rep_ids = [r["id"] for r in reports]
+    placeholders = ",".join("?" for _ in rep_ids)
+    rfiles = [
+        dict(f)
+        for f in db.execute(
+            f"SELECT * FROM report_files WHERE user_id=? AND report_id IN ({placeholders}) ORDER BY orig_name ASC",
+            (user_id, *rep_ids),
+        ).fetchall()
+    ]
+    by_rep: dict[int, list[dict]] = defaultdict(list)
+    for f in rfiles:
+      by_rep[f["report_id"]].append(f)
+    for r in reports:
+      r["files"] = by_rep.get(r["id"], [])
+
+  med_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM medications WHERE user_id=? AND active=1 ORDER BY id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  med_logs = {
+      r["med_id"]: dict(r)
+      for r in db.execute(
+          "SELECT * FROM medication_logs WHERE user_id=? AND log_date=?",
+          (user_id, d),
+      ).fetchall()
+  }
+  for m in med_rows:
+    log = med_logs.get(m["id"])
+    m["taken_on_date"] = bool(log and log.get("status") == "taken")
+    m["side_effect_note"] = log.get("side_effect_note", "") if log else ""
+    m["taken_at"] = log.get("taken_at") if log else None
+    m["low_stock"] = m["remaining_units"] <= m["warn_days"]
+
+  # Build calendar dot index across user records for the selected month & recent dates
+  month_prefix = f"{d[:7]}%"
+  active_dates: dict[str, dict] = {}
+
+  def _mark(dt_str: str, kind: str, cnt: int):
+    ds = str(dt_str or "")[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", ds):
+      return
+    slot = active_dates.setdefault(ds, {"vitals": 0, "meals": 0, "meds": 0, "tags": 0, "labs": 0})
+    slot[kind] += int(cnt)
+
+  for r in db.execute(
+      "SELECT substr(recorded_at,1,10) AS dt, COUNT(*) AS c FROM vitals_daily WHERE user_id=? AND (recorded_at LIKE ? OR recorded_at >= date('now','-45 days')) GROUP BY dt",
+      (user_id, month_prefix),
+  ):
+    _mark(r["dt"], "vitals", r["c"])
+  for r in db.execute(
+      "SELECT substr(eaten_at,1,10) AS dt, COUNT(*) AS c FROM meals_logs WHERE user_id=? AND (eaten_at LIKE ? OR eaten_at >= date('now','-45 days')) GROUP BY dt",
+      (user_id, month_prefix),
+  ):
+    _mark(r["dt"], "meals", r["c"])
+  for r in db.execute(
+      "SELECT log_date AS dt, COUNT(*) AS c FROM medication_logs WHERE user_id=? AND status='taken' AND (log_date LIKE ? OR log_date >= date('now','-45 days')) GROUP BY dt",
+      (user_id, month_prefix),
+  ):
+    _mark(r["dt"], "meds", r["c"])
+  for r in db.execute(
+      "SELECT log_date AS dt, COUNT(*) AS c FROM daily_tags_symptoms WHERE user_id=? AND (log_date LIKE ? OR log_date >= date('now','-45 days')) GROUP BY dt",
+      (user_id, month_prefix),
+  ):
+    _mark(r["dt"], "tags", r["c"])
+  for r in db.execute(
+      "SELECT substr(checkup_date,1,10) AS dt, COUNT(*) AS c FROM lab_results WHERE user_id=? AND checkup_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*' GROUP BY dt",
+      (user_id,),
+  ):
+    _mark(r["dt"], "labs", r["c"])
+
+  return {
+      "date": d,
+      "tags_symptoms": tags_symptoms,
+      "vitals": vitals,
+      "meals": meals,
+      "medications": med_rows,
+      "todos": todos,
+      "labs": labs,
+      "interventions": interventions,
+      "reports": reports,
+      "active_dates": active_dates,
+  }
+
+
 def _render_docx_as_html(path: Path, title: str) -> bytes:
   with zipfile.ZipFile(path) as z:
     root = ET.fromstring(z.read("word/document.xml"))
@@ -784,6 +949,13 @@ class Handler(BaseHTTPRequestHandler):
         data = build_bootstrap(db, user_id, username, is_admin)
       return self.send_json(200, data)
 
+    if path == "/health/v1/diary":
+      target_date = _valid_iso_date(qs.get("date", [date.today().isoformat()])[0])
+      with connect(DB_PATH) as db:
+        ensure_user_initialized(db, user_id, username)
+        data = build_diary(db, user_id, target_date)
+      return self.send_json(200, data)
+
     if path == "/health/v1/export":
       fmt = (qs.get("format", ["json"])[0] or "json").lower()
       with connect(DB_PATH) as db:
@@ -952,12 +1124,9 @@ class Handler(BaseHTTPRequestHandler):
       fat = float(data.get("est_fat_g", 12))
       kcal = float(data.get("est_kcal", 420))
       ppg = float(data["ppg_2h"]) if data.get("ppg_2h") not in (None, "") else None
-      if ppg is not None:
-        score = max(35, min(98, round(105 - max(0, ppg - 6.0) * 14)))
-      else:
-        score = max(45, min(96, round(92 - max(0, carbs - 40) * 0.6)))
+      score = _calc_meal_score(carbs, ppg)
       remind_at = ts + 2 * 3600 * 1000 if data.get("enable_reminder", True) else None
-      eaten_at = str(data.get("eaten_at") or datetime.now().isoformat(timespec="minutes"))[:16]
+      eaten_at = str(data.get("eaten_at") or datetime.now().isoformat(timespec="minutes")).replace(" ", "T")[:16]
       with connect(DB_PATH) as db:
         cur = db.execute(
             """INSERT INTO meals_logs
@@ -988,11 +1157,12 @@ class Handler(BaseHTTPRequestHandler):
     if m_med_toggle:
       med_id = int(m_med_toggle.group(1))
       side_effect = str(data.get("side_effect_note") or "")
+      log_date = _valid_iso_date(data.get("log_date") or today_str)
       with connect(DB_PATH) as db:
         med = db.execute("SELECT * FROM medications WHERE id=? AND user_id=?", (med_id, user_id)).fetchone()
         if not med:
           return self.send_json(404, {"error": "med_not_found"})
-        existing = db.execute("SELECT * FROM medication_logs WHERE user_id=? AND med_id=? AND log_date=?", (user_id, med_id, today_str)).fetchone()
+        existing = db.execute("SELECT * FROM medication_logs WHERE user_id=? AND med_id=? AND log_date=?", (user_id, med_id, log_date)).fetchone()
         if existing and existing["status"] == "taken":
           db.execute("DELETE FROM medication_logs WHERE id=?", (existing["id"],))
           new_rem = min(med["total_units"], med["remaining_units"] + 1)
@@ -1000,12 +1170,12 @@ class Handler(BaseHTTPRequestHandler):
         else:
           db.execute(
               "INSERT OR REPLACE INTO medication_logs(user_id, med_id, log_date, taken_at, status, side_effect_note) VALUES (?, ?, ?, ?, 'taken', ?)",
-              (user_id, med_id, today_str, ts, side_effect),
+              (user_id, med_id, log_date, ts, side_effect),
           )
           new_rem = max(0, med["remaining_units"] - 1)
           taken = True
         db.execute("UPDATE medications SET remaining_units=? WHERE id=?", (new_rem, med_id))
-      return self.send_json(200, {"ok": True, "taken_today": taken, "remaining_units": new_rem})
+      return self.send_json(200, {"ok": True, "log_date": log_date, "taken_today": taken, "taken_on_date": taken, "remaining_units": new_rem})
 
     if path == "/health/v1/rechecks":
       title = str(data.get("title") or "").strip()
@@ -1223,6 +1393,60 @@ class Handler(BaseHTTPRequestHandler):
         )
       return self.send_json(200, {"ok": True, "id": vid})
 
+    m_meal = re.fullmatch(r"/health/v1/meals/(\d+)", path)
+    if m_meal:
+      mid = int(m_meal.group(1))
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT * FROM meals_logs WHERE id=? AND user_id=?", (mid, user_id)).fetchone()
+        if not row:
+          return self.send_json(404, {"error": "meal_not_found"})
+        title = str(data.get("title", row["title"])).strip() or row["title"]
+        meal_type = str(data.get("meal_type", row["meal_type"])).strip() or row["meal_type"]
+        eaten_at = str(data.get("eaten_at", row["eaten_at"])).strip().replace(" ", "T")[:16]
+        carbs = float(data.get("est_carbs_g", row["est_carbs_g"]))
+        protein = float(data.get("est_protein_g", row["est_protein_g"]))
+        fat = float(data.get("est_fat_g", row["est_fat_g"]))
+        kcal = float(data.get("est_kcal", row["est_kcal"]))
+        ppg_raw = data.get("ppg_2h", row["ppg_2h"])
+        ppg = float(ppg_raw) if ppg_raw not in (None, "") else None
+        ai_summary = str(data.get("ai_summary", row["ai_summary"])).strip()
+        score = _calc_meal_score(carbs, ppg)
+        db.execute(
+            """UPDATE meals_logs
+               SET eaten_at=?, meal_type=?, title=?, ai_summary=?,
+                   est_carbs_g=?, est_protein_g=?, est_fat_g=?, est_kcal=?,
+                   ppg_2h=?, meal_score=?
+               WHERE id=? AND user_id=?""",
+            (eaten_at, meal_type, title, ai_summary, carbs, protein, fat, kcal, ppg, score, mid, user_id),
+        )
+        if ppg is not None:
+          db.execute(
+              "INSERT OR REPLACE INTO vitals_daily(user_id, recorded_at, metric_type, value, unit, context, source, note, created_at) VALUES (?, ?, 'ppg_2h', ?, 'mmol/L', '餐后2h', 'meal', ?, ?)",
+              (user_id, eaten_at + ":00", ppg, title, now_ms()),
+          )
+      return self.send_json(200, {"ok": True, "id": mid, "meal_score": score})
+
+    m_med_log = re.fullmatch(r"/health/v1/meds/(\d+)/log", path)
+    if m_med_log:
+      med_id = int(m_med_log.group(1))
+      log_date = _valid_iso_date(data.get("log_date"))
+      note = str(data.get("side_effect_note") or "").strip()
+      with connect(DB_PATH) as db:
+        med = db.execute("SELECT * FROM medications WHERE id=? AND user_id=?", (med_id, user_id)).fetchone()
+        if not med:
+          return self.send_json(404, {"error": "med_not_found"})
+        existing = db.execute("SELECT * FROM medication_logs WHERE user_id=? AND med_id=? AND log_date=?", (user_id, med_id, log_date)).fetchone()
+        if existing:
+          db.execute("UPDATE medication_logs SET side_effect_note=? WHERE id=?", (note, existing["id"]))
+        else:
+          db.execute(
+              "INSERT INTO medication_logs(user_id, med_id, log_date, taken_at, status, side_effect_note) VALUES (?, ?, ?, ?, 'taken', ?)",
+              (user_id, med_id, log_date, now_ms(), note),
+          )
+          new_rem = max(0, med["remaining_units"] - 1)
+          db.execute("UPDATE medications SET remaining_units=? WHERE id=?", (new_rem, med_id))
+      return self.send_json(200, {"ok": True, "log_date": log_date})
+
     m_todo = re.fullmatch(r"/health/v1/todos/(\d+)", path)
     if m_todo:
       tid = int(m_todo.group(1))
@@ -1294,6 +1518,22 @@ class Handler(BaseHTTPRequestHandler):
         cur = db.execute("DELETE FROM vitals_daily WHERE id=? AND user_id=?", (int(m_v.group(1)), user_id))
         if cur.rowcount == 0:
           return self.send_json(404, {"error": "vital_not_found"})
+      return self.send_json(200, {"ok": True})
+
+    m_meal_del = re.fullmatch(r"/health/v1/meals/(\d+)", path)
+    if m_meal_del:
+      with connect(DB_PATH) as db:
+        cur = db.execute("DELETE FROM meals_logs WHERE id=? AND user_id=?", (int(m_meal_del.group(1)), user_id))
+        if cur.rowcount == 0:
+          return self.send_json(404, {"error": "meal_not_found"})
+      return self.send_json(200, {"ok": True})
+
+    m_todo_del = re.fullmatch(r"/health/v1/todos/(\d+)", path)
+    if m_todo_del:
+      with connect(DB_PATH) as db:
+        cur = db.execute("DELETE FROM todos WHERE id=? AND user_id=?", (int(m_todo_del.group(1)), user_id))
+        if cur.rowcount == 0:
+          return self.send_json(404, {"error": "todo_not_found"})
       return self.send_json(200, {"ok": True})
 
     return self.send_json(404, {"error": "not_found"})
