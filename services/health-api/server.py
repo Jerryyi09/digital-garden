@@ -125,6 +125,39 @@ def _eval_ruler_status(val: float, target: dict) -> tuple[str, str]:
     return "ok", "达标"
 
 
+VITAL_TO_LAB_MAP = {
+    "weight": ("Weight", "体重", "一般体征/体成分", "vitals", "kg"),
+    "bmi": ("BMI", "体重指数", "一般体征/体成分", "vitals", "kg/m²"),
+    "sbp": ("SBP", "收缩压", "一般体征/体成分", "vitals", "mmHg"),
+    "dbp": ("DBP", "舒张压", "一般体征/体成分", "vitals", "mmHg"),
+    "fpg": ("FPG/GLU", "空腹血糖", "糖代谢", "glucose", "mmol/L"),
+    "rhr": ("HR", "静息心率", "一般体征/体成分", "vitals", "次/分"),
+    "pulse": ("HR", "静息心率", "一般体征/体成分", "vitals", "次/分"),
+    "body_fat": ("BodyFat%", "体脂肪率", "一般体征/体成分", "vitals", "%"),
+    "waist": ("Waist", "腰围", "一般体征/体成分", "vitals", "cm"),
+    "height": ("Height", "身高", "一般体征/体成分", "vitals", "cm"),
+    "ppg_2h": ("2hPG", "餐后2小时血糖", "糖代谢", "glucose", "mmol/L"),
+    "steps": ("Steps", "每日步数", "一般体征/体成分", "vitals", "步"),
+    "sleep_min": ("Sleep", "睡眠时长", "一般体征/体成分", "vitals", "min"),
+    "hrv": ("HRV", "心率变异性", "一般体征/体成分", "vitals", "ms"),
+}
+
+
+def _date_sort_key(date_str: str, year: int = 0) -> str:
+  s = str(date_str or "").strip()
+  m = re.match(r"^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s](\d{2}:\d{2}(?::\d{2})?))?", s)
+  if m:
+    base = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    return f"{base}T{m.group(4)}" if m.group(4) else f"{base}T00:00:00"
+  m_ym = re.match(r"^(\d{4})[-/](\d{1,2})", s)
+  if m_ym:
+    return f"{m_ym.group(1)}-{int(m_ym.group(2)):02d}-15T00:00:00"
+  if "近期" in s and year:
+    return f"{year}-03-01T00:00:00"
+  yr = year or (int(re.search(r"(19\d{2}|20\d{2})", s).group(1)) if re.search(r"(19\d{2}|20\d{2})", s) else 0)
+  return f"{yr:04d}-06-15T00:00:00" if yr else "0000-00-00T00:00:00"
+
+
 def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False) -> dict:
   ensure_user_initialized(db, user_id, username)
   today_str = date.today().isoformat()
@@ -134,11 +167,18 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
   settings_row = db.execute("SELECT * FROM user_settings WHERE user_id=?", (user_id,)).fetchone()
   settings = dict(settings_row) if settings_row else {}
 
-  # Lab results
+  # Lab results & Vitals
   lab_rows = [
       dict(r)
       for r in db.execute(
           "SELECT * FROM lab_results WHERE user_id=? ORDER BY year ASC, checkup_date ASC, id ASC",
+          (user_id,),
+      ).fetchall()
+  ]
+  vital_rows = [
+      dict(r)
+      for r in db.execute(
+          "SELECT * FROM vitals_daily WHERE user_id=? ORDER BY recorded_at ASC, id ASC",
           (user_id,),
       ).fetchall()
   ]
@@ -150,19 +190,90 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
       ).fetchall()
   ]
 
-  labs_by_code: dict[str, list[dict]] = defaultdict(list)
+  # Unified per-indicator timeline combining lab_results + non-overlapping vitals_daily
+  unified_by_code: dict[str, list[dict]] = defaultdict(list)
+  lab_years_by_code: dict[str, set[int]] = defaultdict(set)
+  lab_days_by_code: dict[str, set[str]] = defaultdict(set)
+  code_meta: dict[str, dict] = {}
+
   for r in lab_rows:
-    labs_by_code[r["indicator_code"]].append(r)
+    code = r["indicator_code"]
+    yr = int(r["year"] or 0)
+    skey = _date_sort_key(r["checkup_date"], yr)
+    day_key = skey[:10]
+    if yr:
+      lab_years_by_code[code].add(yr)
+    lab_days_by_code[code].add(day_key)
+    code_meta[code] = {
+        "name": r["indicator_cn"],
+        "category": r["category"],
+        "system_group": r["system_group"],
+        "unit": r["unit"],
+        "ref_range": r["ref_range"],
+    }
+    unified_by_code[code].append({
+        "record_type": "lab",
+        "id": r["id"],
+        "date": r["checkup_date"],
+        "sort_key": skey,
+        "year": yr,
+        "value": round(float(r["value_num"]), 2) if r["value_num"] is not None else None,
+        "value_text": r["value_text"] or "",
+        "unit": r["unit"] or "",
+        "institution": r["institution"] or "",
+        "ref_range": r["ref_range"] or "",
+        "flag": r["abnormal_flag"] or "",
+        "notes": r["notes"] or "",
+        "source": r["source"] or "import",
+    })
+
+  for v in vital_rows:
+    mapped = VITAL_TO_LAB_MAP.get(v["metric_type"])
+    if not mapped:
+      continue
+    code, cn, cat, sgroup, def_unit = mapped
+    rec_at = str(v["recorded_at"] or "")
+    skey = _date_sort_key(rec_at)
+    yr = int(skey[:4]) if skey[:4].isdigit() else 0
+    day_key = skey[:10]
+    # Avoid duplicating historical CSV import rows that already exist in lab_results for that year/day
+    if v["source"] == "apple_health_import" and (day_key in lab_days_by_code[code] or yr in lab_years_by_code[code]):
+      continue
+    if code not in code_meta:
+      code_meta[code] = {"name": cn, "category": cat, "system_group": sgroup, "unit": v["unit"] or def_unit, "ref_range": ""}
+    disp_date = rec_at[:10] if len(rec_at) >= 10 else rec_at
+    if len(rec_at) >= 16 and not rec_at[11:16] in ("00:00", "23:59", "12:00", "08:30"):
+      disp_date = rec_at[:16].replace("T", " ")
+    unified_by_code[code].append({
+        "record_type": "vital",
+        "id": v["id"],
+        "metric_type": v["metric_type"],
+        "recorded_at": rec_at,
+        "date": disp_date,
+        "sort_key": skey,
+        "year": yr,
+        "value": round(float(v["value"]), 2),
+        "value_text": "",
+        "unit": code_meta[code]["unit"] or v["unit"] or def_unit,
+        "institution": v["context"] or ("Apple Health" if v["source"] == "apple_health" else "日常自录"),
+        "ref_range": code_meta[code]["ref_range"],
+        "flag": "",
+        "notes": v["note"] or "",
+        "source": v["source"] or "manual",
+    })
+
+  for code in unified_by_code:
+    unified_by_code[code].sort(key=lambda x: (x["sort_key"], x["id"]))
 
   dual_rulers = []
   for t in targets:
     code = t["indicator_code"]
-    series = [x for x in labs_by_code.get(code, []) if x["value_num"] is not None]
+    series = [x for x in unified_by_code.get(code, []) if x["value"] is not None]
     if not series:
       continue
-    nums = [float(x["value_num"]) for x in series]
+    nums = [float(x["value"]) for x in series]
     latest = series[-1]
-    val = float(latest["value_num"])
+    val = float(latest["value"])
     st, lbl = _eval_ruler_status(val, t)
     direction = t["direction"]
     opt_txt = f"个人最优 <{t['optimal_max']}" if direction == "low" else f"个人最优 ≥{t['optimal_min']}"
@@ -170,7 +281,7 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
     dual_rulers.append({
         **t,
         "value": round(val, 2),
-        "checkup_date": latest["checkup_date"],
+        "checkup_date": latest["date"],
         "institution": latest["institution"],
         "status": st,
         "status_label": lbl,
@@ -181,54 +292,36 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
         "avg": round(sum(nums) / len(nums), 2),
         "count": len(nums),
         "latest_notes": latest.get("notes") or t.get("notes") or "",
-        "series": [
-            {
-                "date": x["checkup_date"],
-                "year": x["year"],
-                "value": round(float(x["value_num"]), 2),
-                "institution": x["institution"],
-                "flag": x["abnormal_flag"],
-            }
-            for x in series
-        ],
+        "series": series,
     })
 
-  # All numeric lab indicator catalog for arbitrary exploration
+  # All numeric + text indicator catalog (unified labs + recent daily vitals)
   indicator_catalog = []
-  for code, rows in labs_by_code.items():
-    num_rows = [x for x in rows if x["value_num"] is not None]
+  for code, rows in unified_by_code.items():
+    num_rows = [x for x in rows if x["value"] is not None]
     if not num_rows:
       continue
+    meta = code_meta[code]
     latest = num_rows[-1]
-    vals = [float(x["value_num"]) for x in num_rows]
+    vals = [float(x["value"]) for x in num_rows]
     indicator_catalog.append({
         "code": code,
-        "name": latest["indicator_cn"],
-        "category": latest["category"],
-        "system_group": latest["system_group"],
-        "unit": latest["unit"],
+        "name": meta["name"],
+        "category": meta["category"],
+        "system_group": meta["system_group"],
+        "unit": meta["unit"] or latest["unit"],
         "latest": round(vals[-1], 2),
-        "latest_date": latest["checkup_date"],
-        "ref_range": latest["ref_range"],
-        "abnormal_flag": latest["abnormal_flag"],
+        "latest_date": latest["date"],
+        "ref_range": meta["ref_range"] or latest["ref_range"],
+        "abnormal_flag": latest["flag"],
         "count": len(vals),
         "peak": round(max(vals), 2),
         "avg": round(sum(vals) / len(vals), 2),
-        "series": [
-            {"date": x["checkup_date"], "year": x["year"], "value": round(float(x["value_num"]), 2)}
-            for x in num_rows
-        ],
+        "series": num_rows,
+        "all_records": rows,
     })
   indicator_catalog.sort(key=lambda x: (-x["count"], x["category"], x["code"]))
 
-  # Vitals
-  vital_rows = [
-      dict(r)
-      for r in db.execute(
-          "SELECT * FROM vitals_daily WHERE user_id=? ORDER BY recorded_at ASC, id ASC",
-          (user_id,),
-      ).fetchall()
-  ]
   latest_vitals: dict[str, dict] = {}
   for v in vital_rows:
     latest_vitals[v["metric_type"]] = v
@@ -415,6 +508,7 @@ def build_bootstrap(db, user_id: int, username: str = "", is_admin: bool = False
           "indicators": len(indicator_catalog),
       },
       "latest_vitals": latest_vitals,
+      "vitals_list": list(reversed(vital_rows[-150:])),
       "daily_series": daily_series,
       "today_tags": today_tags,
       "todos": todo_rows,
@@ -1078,6 +1172,57 @@ class Handler(BaseHTTPRequestHandler):
     if data is None:
       return self.send_json(400, {"error": "invalid_json"})
 
+    m_lab = re.fullmatch(r"/health/v1/labs/(\d+)", path)
+    if m_lab:
+      lid = int(m_lab.group(1))
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT * FROM lab_results WHERE id=? AND user_id=?", (lid, user_id)).fetchone()
+        if not row:
+          return self.send_json(404, {"error": "lab_not_found"})
+        cdate = str(data.get("checkup_date", row["checkup_date"])).strip()
+        yr_m = re.search(r"(19\d{2}|20\d{2})", cdate)
+        yr = int(yr_m.group(1)) if yr_m else int(row["year"] or 0)
+        val_raw = data.get("value_num", row["value_num"])
+        val_num = float(val_raw) if val_raw not in (None, "") else None
+        db.execute(
+            """UPDATE lab_results
+               SET checkup_date=?, year=?, institution=?, value_num=?, value_text=?,
+                   unit=?, ref_range=?, abnormal_flag=?, notes=?
+               WHERE id=? AND user_id=?""",
+            (
+                cdate,
+                yr,
+                str(data.get("institution", row["institution"])).strip(),
+                val_num,
+                str(data.get("value_text", row["value_text"])).strip(),
+                str(data.get("unit", row["unit"])).strip(),
+                str(data.get("ref_range", row["ref_range"])).strip(),
+                str(data.get("abnormal_flag", row["abnormal_flag"])).strip(),
+                str(data.get("notes", row["notes"])).strip(),
+                lid,
+                user_id,
+            ),
+        )
+      return self.send_json(200, {"ok": True, "id": lid})
+
+    m_vital = re.fullmatch(r"/health/v1/vitals/(\d+)", path)
+    if m_vital:
+      vid = int(m_vital.group(1))
+      with connect(DB_PATH) as db:
+        row = db.execute("SELECT * FROM vitals_daily WHERE id=? AND user_id=?", (vid, user_id)).fetchone()
+        if not row:
+          return self.send_json(404, {"error": "vital_not_found"})
+        rec_at = str(data.get("recorded_at", row["recorded_at"])).strip().replace(" ", "T")[:19]
+        val = float(data.get("value", row["value"]))
+        unit = str(data.get("unit", row["unit"])).strip()
+        ctx = str(data.get("context", row["context"])).strip()
+        note = str(data.get("note", row["note"])).strip()
+        db.execute(
+            "UPDATE vitals_daily SET recorded_at=?, value=?, unit=?, context=?, note=? WHERE id=? AND user_id=?",
+            (rec_at, val, unit, ctx, note, vid, user_id),
+        )
+      return self.send_json(200, {"ok": True, "id": vid})
+
     m_todo = re.fullmatch(r"/health/v1/todos/(\d+)", path)
     if m_todo:
       tid = int(m_todo.group(1))
@@ -1135,10 +1280,20 @@ class Handler(BaseHTTPRequestHandler):
         db.execute("DELETE FROM ai_messages WHERE user_id=?", (user_id,))
       return self.send_json(200, {"ok": True})
 
+    m_l = re.fullmatch(r"/health/v1/labs/(\d+)", path)
+    if m_l:
+      with connect(DB_PATH) as db:
+        cur = db.execute("DELETE FROM lab_results WHERE id=? AND user_id=?", (int(m_l.group(1)), user_id))
+        if cur.rowcount == 0:
+          return self.send_json(404, {"error": "lab_not_found"})
+      return self.send_json(200, {"ok": True})
+
     m_v = re.fullmatch(r"/health/v1/vitals/(\d+)", path)
     if m_v:
       with connect(DB_PATH) as db:
-        db.execute("DELETE FROM vitals_daily WHERE id=? AND user_id=?", (int(m_v.group(1)), user_id))
+        cur = db.execute("DELETE FROM vitals_daily WHERE id=? AND user_id=?", (int(m_v.group(1)), user_id))
+        if cur.rowcount == 0:
+          return self.send_json(404, {"error": "vital_not_found"})
       return self.send_json(200, {"ok": True})
 
     return self.send_json(404, {"error": "not_found"})

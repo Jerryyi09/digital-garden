@@ -88,8 +88,10 @@ const state = {
   trendsMode: "labs", // 'labs' | 'daily'
   labCategory: "all", // 'all' | 'lipids' | 'glucose' | 'liver' | 'kidney' | 'imaging'
   labChartKey: "lipids", // 'lipids' | 'fpg' | 'ggt' | 'custom:<code>'
+  lipidDetailCode: "LDL-C", // sub-selector when labChartKey === 'lipids'
   dailyRange: 14,
   dailyMetric: "glucose", // 'glucose' | 'bp' | 'weight'
+  dailyListFilter: "all", // 'all' | 'glucose' | 'bp' | 'weight' | 'activity'
   clinicRole: "cardio", // 'cardio' | 'endo' | 'general'
   ocrDraft: null,
   ocrFile: null,
@@ -510,7 +512,7 @@ function renderTodayView(snap) {
           <div class="metric-sub">目标 &lt;2.60 · ${esc(ldlRuler?.checkup_date || "体检基线")}</div>
         </button>
 
-        <button type="button" class="metric-card" data-action="jump-lab" data-chart="ggt">
+        <button type="button" class="metric-card" data-action="jump-lab" data-chart="custom:Weight">
           <div class="metric-head">
             <span class="metric-title-wrap">
               <span class="metric-icon" style="background:var(--soft-purple-bg);color:var(--ios-purple)">
@@ -523,7 +525,7 @@ function renderTodayView(snap) {
           <div class="metric-val-row">
             <div><span class="metric-number">${esc(wtVal)}</span><span class="metric-unit">kg</span></div>
           </div>
-          <div class="metric-sub">${lv.steps ? `步数 ${Math.round(lv.steps.value)} · ` : ""}点击查看肝功趋势</div>
+          <div class="metric-sub">${lv.weight ? `${String(lv.weight.recorded_at).slice(0, 10)} · ` : ""}点击查看完整历史与修订</div>
         </button>
       </div>
 
@@ -632,6 +634,151 @@ function renderDualRulerCard(ind) {
   `
 }
 
+function sourceBadge(src) {
+  if (src === "apple_health") return `<span class="source-chip ah">Apple Health</span>`
+  if (src === "manual") return `<span class="source-chip manual">自录</span>`
+  if (src === "ocr") return `<span class="source-chip ocr">OCR</span>`
+  if (src === "meal") return `<span class="source-chip manual">单餐</span>`
+  return `<span class="source-chip">体检档案</span>`
+}
+
+function activeDetailIndicator(snap) {
+  const catalog = snap.indicator_catalog || []
+  let targetCode = ""
+  if (state.labChartKey.startsWith("custom:")) {
+    targetCode = state.labChartKey.slice(7)
+  } else if (state.labChartKey === "fpg") {
+    targetCode = "FPG/GLU"
+  } else if (state.labChartKey === "ggt") {
+    targetCode = "GGT"
+  } else {
+    targetCode = state.lipidDetailCode || "LDL-C"
+  }
+  return catalog.find((c) => c.code.toUpperCase() === targetCode.toUpperCase()) || catalog[0] || null
+}
+
+function renderIndicatorHistoryCard(snap) {
+  const item = activeDetailIndicator(snap)
+  if (!item) return ""
+  const records = [...(item.all_records || item.series || [])].reverse()
+  const lipidTabs = state.labChartKey === "lipids" ? `
+    <div class="h-scroll" style="margin-bottom:10px">
+      ${["LDL-C", "TC", "TG", "HDL-C"].map((code) => `
+        <button type="button" class="filter-pill ${item.code === code ? "active" : ""}" style="padding:5px 11px;font-size:12px" data-action="set-lipid-detail" data-code="${code}">${code}</button>
+      `).join("")}
+    </div>
+  ` : ""
+
+  return `
+    <div class="ios-card">
+      <div class="section-header" style="padding:0 0 8px">
+        <div>
+          <h2 class="section-title" style="font-size:17px">${esc(item.name)} <span style="font-size:13px;color:var(--label-tertiary);font-weight:600">${esc(item.code)}</span></h2>
+          <div class="section-meta tabular">共 ${records.length} 条历年记录 · 均值 ${item.avg} / 峰值 ${item.peak} ${esc(item.unit)}</div>
+        </div>
+        <button type="button" class="secondary-btn" style="padding:6px 11px;font-size:12.5px" data-action="open-add-indicator-record" data-code="${esc(item.code)}">+ 补录一条</button>
+      </div>
+      ${lipidTabs}
+      <div class="history-list">
+        ${records.map((rec) => {
+          const valDisp = rec.value != null ? rec.value : (rec.value_text || "—")
+          const flagHtml = rec.flag && rec.flag !== "正常" ? `<span class="status-pill ${rec.flag.includes("高") || rec.flag.includes("异常") ? "warn" : "ok"}" style="padding:1px 6px;font-size:10.5px">${esc(rec.flag)}</span>` : ""
+          return `
+            <div class="history-row">
+              <div class="history-main">
+                <div class="history-top">
+                  <span class="history-date">${esc(rec.date)}</span>
+                  ${sourceBadge(rec.source)}
+                  ${flagHtml}
+                </div>
+                <div class="history-sub">${esc(rec.institution || "未标注机构")}${rec.notes ? ` · ${esc(rec.notes)}` : ""}</div>
+              </div>
+              <div class="history-right">
+                <div class="history-val">${esc(valDisp)}<small>${esc(rec.unit || item.unit)}</small></div>
+                <button type="button" class="edit-mini-btn" data-action="edit-history-record" data-type="${esc(rec.record_type)}" data-id="${rec.id}" data-code="${esc(item.code)}">修订</button>
+              </div>
+            </div>
+          `
+        }).join("")}
+      </div>
+    </div>
+  `
+}
+
+const VITAL_LABELS = {
+  fpg: ["空腹血糖", "glucose"],
+  ppg_2h: ["餐后2h血糖", "glucose"],
+  glucose: ["血糖", "glucose"],
+  sbp: ["收缩压", "bp"],
+  dbp: ["舒张压", "bp"],
+  weight: ["体重", "weight"],
+  bmi: ["BMI", "weight"],
+  body_fat: ["体脂率", "weight"],
+  waist: ["腰围", "weight"],
+  steps: ["步数", "activity"],
+  pulse: ["心率", "activity"],
+  rhr: ["静息心率", "activity"],
+  hrv: ["HRV", "activity"],
+  sleep_min: ["睡眠时长", "activity"],
+  exercise_min: ["运动分钟", "activity"],
+  height: ["身高", "weight"],
+}
+
+function renderDailyVitalsLedger(snap) {
+  const all = snap.vitals_list || []
+  const filtered = all.filter((v) => {
+    if (state.dailyListFilter === "all") return true
+    const grp = VITAL_LABELS[v.metric_type]?.[1] || "other"
+    return grp === state.dailyListFilter
+  }).slice(0, 30)
+
+  const filters = [
+    { id: "all", label: "全部" },
+    { id: "glucose", label: "血糖" },
+    { id: "bp", label: "血压" },
+    { id: "weight", label: "体重/体成分" },
+    { id: "activity", label: "步数/心率/睡眠" },
+  ]
+
+  return `
+    <div class="ios-card">
+      <details open>
+        <summary class="archive-summary">
+          <div>
+            <strong style="font-size:17px">近期日常体征明细与修订</strong>
+            <div class="section-meta" style="margin-top:2px">点击「修订」可修正数值、时间或删除误录</div>
+          </div>
+          <span style="font-size:12.5px;color:var(--ios-blue);font-weight:600">${all.length} 条 ›</span>
+        </summary>
+        <div class="h-scroll" style="margin:10px 0 6px">
+          ${filters.map((f) => `<button type="button" class="filter-pill ${state.dailyListFilter === f.id ? "active" : ""}" style="padding:5px 11px;font-size:12px" data-action="set-daily-list-filter" data-filter="${f.id}">${f.label}</button>`).join("")}
+        </div>
+        <div class="history-list">
+          ${filtered.length ? filtered.map((v) => {
+            const label = VITAL_LABELS[v.metric_type]?.[0] || v.metric_type
+            const dt = String(v.recorded_at || "").replace("T", " ").slice(0, 16)
+            return `
+              <div class="history-row">
+                <div class="history-main">
+                  <div class="history-top">
+                    <span class="history-date">${esc(label)}</span>
+                    ${sourceBadge(v.source)}
+                  </div>
+                  <div class="history-sub">${esc(dt)} · ${esc(v.context || "记录")}${v.note ? ` · ${esc(v.note)}` : ""}</div>
+                </div>
+                <div class="history-right">
+                  <div class="history-val">${esc(v.value)}<small>${esc(v.unit)}</small></div>
+                  <button type="button" class="edit-mini-btn" data-action="edit-history-record" data-type="vital" data-id="${v.id}" data-code="">修订</button>
+                </div>
+              </div>
+            `
+          }).join("") : `<div style="padding:14px 0;text-align:center;color:var(--label-tertiary);font-size:13.5px">该分类暂无体征记录</div>`}
+        </div>
+      </details>
+    </div>
+  `
+}
+
 function renderTrendsView(snap) {
   const isLabs = state.trendsMode === "labs"
 
@@ -653,6 +800,7 @@ function renderTrendsView(snap) {
       { key: "lipids", label: "血脂四项" },
       { key: "fpg", label: "空腹血糖" },
       { key: "ggt", label: "GGT 肝功" },
+      { key: "custom:Weight", label: "体重" },
     ]
 
     return `
@@ -695,6 +843,9 @@ function renderTrendsView(snap) {
             </div>
           ` : ""}
         </div>
+
+        <!-- Single-Indicator Full Historical Ledger & Revision -->
+        ${renderIndicatorHistoryCard(snap)}
 
         <!-- Organ System Filter Pills -->
         <div class="h-scroll">
@@ -804,6 +955,9 @@ function renderTrendsView(snap) {
 
         <div id="trendsChartHost"></div>
       </div>
+
+      <!-- Daily Vitals Ledger & Revision -->
+      ${renderDailyVitalsLedger(snap)}
 
       <!-- Tag Attribution Insights -->
       <div class="ios-card">
@@ -1644,6 +1798,96 @@ function openWebhookGuide() {
   `)
 }
 
+function openEditRecordSheet(recordType, recordId, indicatorCode) {
+  const snap = state.snapshot
+  if (!snap) return
+  if (recordType === "vital") {
+    const v = (snap.vitals_list || []).find((x) => Number(x.id) === Number(recordId))
+    if (!v) return showToast("未找到该条体征记录")
+    const label = VITAL_LABELS[v.metric_type]?.[0] || v.metric_type
+    openSheet(`
+      <div class="sheet-header">
+        <h2 class="sheet-title">修订体征 · ${esc(label)}</h2>
+        <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
+      </div>
+      <form id="editRecordForm" class="stack-sm">
+        <input type="hidden" name="record_type" value="vital" />
+        <input type="hidden" name="record_id" value="${v.id}" />
+        <div class="form-grid-2">
+          <div class="field"><label>实测数值</label><input name="value" type="number" step="0.01" value="${esc(v.value)}" required /></div>
+          <div class="field"><label>单位</label><input name="unit" type="text" value="${esc(v.unit || "")}" /></div>
+        </div>
+        <div class="field"><label>测量时间（YYYY-MM-DD HH:MM）</label><input name="recorded_at" type="text" value="${esc(String(v.recorded_at || "").replace("T", " ").slice(0, 16))}" required /></div>
+        <div class="field"><label>场景 / 来源说明</label><input name="context" type="text" value="${esc(v.context || "")}" /></div>
+        <div class="field"><label>备注</label><input name="note" type="text" value="${esc(v.note || "")}" placeholder="可选备注" /></div>
+        <div class="form-grid-2" style="margin-top:6px">
+          <button type="button" class="danger-btn" data-action="delete-history-record" data-type="vital" data-id="${v.id}">删除此条</button>
+          <button type="submit" class="primary-btn">保存修订</button>
+        </div>
+      </form>
+    `)
+    return
+  }
+
+  const cat = (snap.indicator_catalog || []).find((c) => c.code === indicatorCode)
+  const rec = (cat?.all_records || cat?.series || []).find((r) => r.record_type === "lab" && Number(r.id) === Number(recordId))
+  if (!rec) return showToast("未找到该条检验记录")
+  openSheet(`
+    <div class="sheet-header">
+      <h2 class="sheet-title">修订历史 · ${esc(cat.name)}</h2>
+      <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
+    </div>
+    <form id="editRecordForm" class="stack-sm">
+      <input type="hidden" name="record_type" value="lab" />
+      <input type="hidden" name="record_id" value="${rec.id}" />
+      <div class="form-grid-2">
+        <div class="field"><label>检查日期</label><input name="checkup_date" type="text" value="${esc(rec.date)}" required /></div>
+        <div class="field"><label>医院 / 机构</label><input name="institution" type="text" value="${esc(rec.institution || "")}" /></div>
+      </div>
+      <div class="form-grid-3">
+        <div class="field"><label>数值</label><input name="value_num" type="number" step="0.01" value="${rec.value ?? ""}" /></div>
+        <div class="field"><label>单位</label><input name="unit" type="text" value="${esc(rec.unit || cat.unit || "")}" /></div>
+        <div class="field"><label>状态标记</label><input name="abnormal_flag" type="text" value="${esc(rec.flag || "正常")}" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>参考范围</label><input name="ref_range" type="text" value="${esc(rec.ref_range || "")}" /></div>
+        <div class="field"><label>文本结果（非数值项）</label><input name="value_text" type="text" value="${esc(rec.value_text || "")}" /></div>
+      </div>
+      <div class="field"><label>临床备注</label><input name="notes" type="text" value="${esc(rec.notes || "")}" /></div>
+      <div class="form-grid-2" style="margin-top:6px">
+        <button type="button" class="danger-btn" data-action="delete-history-record" data-type="lab" data-id="${rec.id}">删除此条</button>
+        <button type="submit" class="primary-btn">保存修订</button>
+      </div>
+    </form>
+  `)
+}
+
+function openAddIndicatorRecordSheet(code) {
+  const cat = (state.snapshot?.indicator_catalog || []).find((c) => c.code === code)
+  if (!cat) return
+  openSheet(`
+    <div class="sheet-header">
+      <h2 class="sheet-title">补录 · ${esc(cat.name)} (${esc(cat.code)})</h2>
+      <button type="button" class="sheet-close" data-action="close-sheet">✕</button>
+    </div>
+    <form id="addSingleLabForm" class="stack-sm">
+      <input type="hidden" name="indicator_cn" value="${esc(cat.name)}" />
+      <input type="hidden" name="indicator_code" value="${esc(cat.code)}" />
+      <input type="hidden" name="category" value="${esc(cat.category || "其他")}" />
+      <div class="form-grid-2">
+        <div class="field"><label>检查日期</label><input name="checkup_date" type="date" value="${new Date().toISOString().slice(0, 10)}" required /></div>
+        <div class="field"><label>医院 / 机构</label><input name="institution" type="text" value="自测 / 门诊复查" /></div>
+      </div>
+      <div class="form-grid-2">
+        <div class="field"><label>实测数值 (${esc(cat.unit)})</label><input name="value_num" type="number" step="0.01" required placeholder="输入数值" /></div>
+        <div class="field"><label>单位</label><input name="unit" type="text" value="${esc(cat.unit || "")}" /></div>
+      </div>
+      <div class="field"><label>备注（可选）</label><input name="notes" type="text" placeholder="如：空腹晨测 / 换药后复查" /></div>
+      <button type="submit" class="primary-btn full">保存到历史曲线</button>
+    </form>
+  `)
+}
+
 function openSettingsSheet() {
   const p = state.prefs
   const acct = state.snapshot?.account || state.auth
@@ -1855,6 +2099,24 @@ document.addEventListener("click", async (e) => {
     } else if (act === "set-lab-chart") {
       state.labChartKey = el.dataset.chart
       render()
+    } else if (act === "set-lipid-detail") {
+      state.lipidDetailCode = el.dataset.code
+      render()
+    } else if (act === "set-daily-list-filter") {
+      state.dailyListFilter = el.dataset.filter
+      render()
+    } else if (act === "edit-history-record") {
+      openEditRecordSheet(el.dataset.type, el.dataset.id, el.dataset.code)
+    } else if (act === "open-add-indicator-record") {
+      openAddIndicatorRecordSheet(el.dataset.code)
+    } else if (act === "delete-history-record") {
+      const rtype = el.dataset.type
+      const rid = el.dataset.id
+      if (!confirm("确定要删除这条历史记录吗？删除后无法撤销。")) return
+      await apiFetch(rtype === "vital" ? `/vitals/${rid}` : `/labs/${rid}`, { method: "DELETE" })
+      closeSheet()
+      await loadBootstrap(true)
+      showToast("历史记录已删除，曲线已更新")
     } else if (act === "select-indicator-chart") {
       state.labChartKey = `custom:${el.dataset.code}`
       render()
@@ -2250,6 +2512,60 @@ document.addEventListener("submit", async (e) => {
       closeSheet()
       await loadBootstrap(true)
       showToast("今日实验数据已记录")
+    } else if (form.id === "editRecordForm") {
+      const rtype = String(fd.get("record_type"))
+      const rid = String(fd.get("record_id"))
+      if (rtype === "vital") {
+        await apiFetch(`/vitals/${rid}`, {
+          method: "PATCH",
+          body: {
+            recorded_at: String(fd.get("recorded_at") || "").trim().replace(" ", "T"),
+            value: Number(fd.get("value")),
+            unit: String(fd.get("unit") || "").trim(),
+            context: String(fd.get("context") || "").trim(),
+            note: String(fd.get("note") || "").trim(),
+          },
+        })
+      } else {
+        const rawVal = fd.get("value_num")
+        await apiFetch(`/labs/${rid}`, {
+          method: "PATCH",
+          body: {
+            checkup_date: String(fd.get("checkup_date") || "").trim(),
+            institution: String(fd.get("institution") || "").trim(),
+            value_num: rawVal !== null && String(rawVal).trim() !== "" ? Number(rawVal) : null,
+            value_text: String(fd.get("value_text") || "").trim(),
+            unit: String(fd.get("unit") || "").trim(),
+            ref_range: String(fd.get("ref_range") || "").trim(),
+            abnormal_flag: String(fd.get("abnormal_flag") || "").trim(),
+            notes: String(fd.get("notes") || "").trim(),
+          },
+        })
+      }
+      closeSheet()
+      await loadBootstrap(true)
+      showToast("历史数据已修订，曲线与统计已刷新")
+    } else if (form.id === "addSingleLabForm") {
+      await apiFetch("/labs", {
+        method: "POST",
+        body: {
+          checkup_date: String(fd.get("checkup_date") || ""),
+          institution: String(fd.get("institution") || "自测 / 门诊"),
+          items: [
+            {
+              indicator_cn: String(fd.get("indicator_cn")),
+              indicator_code: String(fd.get("indicator_code")),
+              category: String(fd.get("category") || "其他"),
+              value_num: Number(fd.get("value_num")),
+              unit: String(fd.get("unit") || ""),
+              notes: String(fd.get("notes") || ""),
+            },
+          ],
+        },
+      })
+      closeSheet()
+      await loadBootstrap(true)
+      showToast("已补录至该指标历史曲线")
     } else if (form.id === "csvImportForm") {
       const file = document.getElementById("csvFileInput")?.files?.[0]
       if (!file) return

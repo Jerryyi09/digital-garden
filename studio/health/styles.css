@@ -895,6 +895,106 @@ button {
 }
 .echo-table tr:last-child td { border-bottom: none; }
 
+/* ==================== HISTORY LEDGER & RECORD REVISION ==================== */
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 4px;
+}
+
+.history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 4px;
+  border-bottom: 0.5px solid var(--separator);
+}
+.history-row:last-child { border-bottom: none; padding-bottom: 2px; }
+
+.history-main {
+  flex: 1;
+  min-width: 0;
+}
+.history-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.history-date {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--label-primary);
+  font-variant-numeric: tabular-nums;
+}
+.source-chip {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: var(--bg-tertiary);
+  color: var(--label-secondary);
+}
+.source-chip.ah { background: var(--soft-pink-bg); color: var(--ios-pink); }
+.source-chip.manual { background: var(--soft-blue-bg); color: var(--ios-blue); }
+.source-chip.ocr { background: var(--soft-purple-bg); color: var(--ios-purple); }
+
+.history-sub {
+  font-size: 12.5px;
+  color: var(--label-secondary);
+  margin-top: 3px;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.history-val {
+  font-size: 16px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.history-val small {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--label-secondary);
+  margin-left: 2px;
+}
+.edit-mini-btn {
+  padding: 6px 11px;
+  border-radius: 9px;
+  background: var(--soft-blue-bg);
+  color: var(--ios-blue);
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  transition: transform 0.15s var(--spring);
+}
+.edit-mini-btn:active { transform: scale(0.94); }
+
+.danger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 11px 16px;
+  border-radius: 13px;
+  background: var(--soft-alert-bg);
+  color: var(--soft-alert-fg);
+  font-size: 14.5px;
+  font-weight: 700;
+  transition: transform 0.15s var(--spring);
+}
+.danger-btn:active { transform: scale(0.97); }
+
 /* ==================== MEALS, MEDS, REPORTS, EXPERIMENTS ==================== */
 
 .meal-card {

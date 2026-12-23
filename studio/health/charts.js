@@ -5,7 +5,7 @@
 
 function lblFormat(lbl) {
   return String(lbl ?? "")
-    .replace(/^(\d{4})-(\d{2})-(\d{2})$/, "$1/$2")
+    .replace(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/, "$1/$2")
     .replace(/^(\d{4})年.*/, "$1")
     .replace(/近期$/, "")
 }

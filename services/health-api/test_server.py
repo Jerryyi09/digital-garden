@@ -160,6 +160,43 @@ class HealthApiTest(unittest.TestCase):
     self.assertIn("text/html", headers.get("Content-Type", ""))
     self.assertIn("<html", html_bytes.decode("utf-8"))
 
+  def test_unified_weight_timeline_and_record_revision(self):
+    hdr = {"Authorization": "dev-admin"}
+    # Add a recent 2026-12-22 weight via vitals_daily
+    st, _, _ = self.request("POST", "/health/v1/vitals", body={"metric_type": "weight", "value": 66.8, "unit": "kg", "recorded_at": "2026-12-22T08:00:00", "context": "晨起"}, headers=hdr)
+    self.assertEqual(st, 200)
+
+    # Verify Weight in indicator_catalog now includes both <=2017 exam weights AND 2026-12-22 vital weight!
+    st, snap, _ = self.request("GET", "/health/v1/bootstrap", headers=hdr)
+    self.assertEqual(st, 200)
+    wt = next((c for c in snap["indicator_catalog"] if c["code"] == "Weight"), None)
+    self.assertIsNotNone(wt)
+    self.assertEqual(wt["latest"], 66.8)
+    self.assertIn("2026-12-22", wt["latest_date"])
+    recent_vital = wt["series"][-1]
+    self.assertEqual(recent_vital["record_type"], "vital")
+
+    # Edit the vital record via PATCH /health/v1/vitals/<id>
+    st, _, _ = self.request("PATCH", f"/health/v1/vitals/{recent_vital['id']}", body={"value": 66.5, "note": "已校正"}, headers=hdr)
+    self.assertEqual(st, 200)
+    _, snap2, _ = self.request("GET", "/health/v1/bootstrap", headers=hdr)
+    wt2 = next(c for c in snap2["indicator_catalog"] if c["code"] == "Weight")
+    self.assertEqual(wt2["latest"], 66.5)
+
+    # Create a custom lab entry, edit it via PATCH, then delete it via DELETE
+    st, _, _ = self.request("POST", "/health/v1/labs", body={"checkup_date": "2026-12-22", "institution": "测试门诊", "items": [{"indicator_cn": "总胆固醇", "indicator_code": "TC", "category": "血脂代谢", "value_num": 5.5, "unit": "mmol/L"}]}, headers=hdr)
+    self.assertEqual(st, 200)
+    _, snap3, _ = self.request("GET", "/health/v1/bootstrap", headers=hdr)
+    tc = next(c for c in snap3["indicator_catalog"] if c["code"] == "TC")
+    added = next(r for r in tc["series"] if r["date"] == "2026-12-22")
+    st, _, _ = self.request("PATCH", f"/health/v1/labs/{added['id']}", body={"value_num": 5.3, "notes": "修订核验"}, headers=hdr)
+    self.assertEqual(st, 200)
+    # Member 2 cannot edit or delete admin's lab record
+    st_forbid, _, _ = self.request("PATCH", f"/health/v1/labs/{added['id']}", body={"value_num": 9.9}, headers={"Authorization": "dev-token-user2"})
+    self.assertEqual(st_forbid, 404)
+    st_del, _, _ = self.request("DELETE", f"/health/v1/labs/{added['id']}", headers=hdr)
+    self.assertEqual(st_del, 200)
+
 
 if __name__ == "__main__":
   unittest.main()
